@@ -391,7 +391,7 @@ async function baileys() {
 // library default when the lookup fails or only returns a fallback value.
 async function currentWaVersion(library) {
   try {
-    const latest = await library.fetchLatestWaWebVersion?.({});
+    const latest = await library.fetchLatestWaWebVersion?.({ signal: AbortSignal.timeout(10_000) });
     if (latest?.isLatest && Array.isArray(latest.version)) return { version: latest.version };
   } catch {}
   return {};
