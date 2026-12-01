@@ -386,6 +386,17 @@ async function baileys() {
   return { ...library, makeWASocket: library.default || library.makeWASocket };
 }
 
+// The pinned Baileys announces a WA Web version that WhatsApp eventually
+// rejects (405 Connection Failure). Ask for the current one; fall back to the
+// library default when the lookup fails or only returns a fallback value.
+async function currentWaVersion(library) {
+  try {
+    const latest = await library.fetchLatestWaWebVersion?.({});
+    if (latest?.isLatest && Array.isArray(latest.version)) return { version: latest.version };
+  } catch {}
+  return {};
+}
+
 function pairingStatusCode(error) {
   const status = error?.output?.statusCode ?? error?.statusCode;
   return Number.isInteger(status) && status >= 100 && status <= 599
@@ -423,13 +434,14 @@ async function pair() {
       return;
     }
     process.stderr.write(`${JSON.stringify({ event: 'whatsapp_pairing_started', attemptId })}\n`);
-    const { makeWASocket, useMultiFileAuthState, Browsers } = await baileys();
+    const library = await baileys();
+    const { makeWASocket, useMultiFileAuthState, Browsers } = library;
     let requested = false;
     let linked = false;
     async function connectForPair() {
       const { state, saveCreds } = await useMultiFileAuthState(authPath);
       if (state.creds.me && !requested) throw new Error('this device is already paired');
-      const socket = makeWASocket({ auth: state, browser: Browsers.macOS('Chrome'), printQRInTerminal: false, logger });
+      const socket = makeWASocket({ ...(await currentWaVersion(library)), auth: state, browser: Browsers.macOS('Chrome'), printQRInTerminal: false, logger });
       socket.ev.on('creds.update', () => {
         saveCreds().catch((error) => {
           fail('credentials', 'pairing_setup_failed', error);
@@ -481,7 +493,8 @@ async function pair() {
 async function serve() {
   ensurePrivateDir(dir);
   ensurePrivateDir(authPath);
-  const { makeWASocket, useMultiFileAuthState, Browsers, DisconnectReason, downloadMediaMessage } = await baileys();
+  const library = await baileys();
+  const { makeWASocket, useMultiFileAuthState, Browsers, DisconnectReason, downloadMediaMessage } = library;
   const initialAuth = await useMultiFileAuthState(authPath);
   if (!initialAuth.state.creds.me) throw new Error('device not paired: run pair first');
   const state = loadState(dir);
@@ -819,7 +832,7 @@ async function serve() {
   async function connect() {
     const { state: credentials, saveCreds } = await useMultiFileAuthState(authPath);
     if (!credentials.creds.me) throw new Error('device not paired: run pair first');
-    const socket = makeWASocket({ auth: credentials, browser: Browsers.macOS('Chrome'), printQRInTerminal: false, syncFullHistory: false, logger });
+    const socket = makeWASocket({ ...(await currentWaVersion(library)), auth: credentials, browser: Browsers.macOS('Chrome'), printQRInTerminal: false, syncFullHistory: false, logger });
     whatsapp = socket;
     socket.ev.on('creds.update', saveCreds);
     socket.ev.on('messages.upsert', ({ messages, type }) => {
@@ -886,6 +899,7 @@ async function serve() {
         process.stderr.write('WhatsApp device logged out; pair again\n');
         return;
       }
+      process.stderr.write(`WhatsApp connection closed (status ${code ?? 'unknown'}): ${lastDisconnect?.error?.message || 'no reason'}; reconnecting\n`);
       setTimeout(() => connect().catch((error) => process.stderr.write(`reconnect failed: ${error.message}\n`)), 5000);
     });
   }
