@@ -80,8 +80,10 @@ need this shell session.
 
 Send `@agent hello` in Message Yourself (or just `hello` with an empty `LOCAL_WHATSAPP_PREFIX`). Replies can be text or native images. The bridge
 shows an eyes reaction when the session acknowledges that it has begun work.
-A queued message receives no reaction merely because the bridge accepted it. Set `LOCAL_WHATSAPP_DEBUG=1` to also
-send diagnostic text receipts; these are off by default. Agent replies and responses to explicit
+A queued message receives no reaction merely because the bridge accepted it. Set `LOCAL_WHATSAPP_DEBUG=receipt` for receipt diagnostics, `router` for routing
+decisions, or `receipt,router` for both. `1` and `*` also enable both for
+compatibility. Separate categories with commas or spaces; diagnostics are off
+by default. Restart the bridge after changing the setting. Agent replies and responses to explicit
 commands remain enabled, and delivery errors are logged to stderr. Pairing failures also
 write JSON diagnostics with an opaque attempt ID, failure stage, stable category,
 and provider status code when available. They never include the phone number,
@@ -173,7 +175,7 @@ it. The chosen session may run `ack` while the command is still running. The bri
 The bridge stays mechanism. Which session, which model decides and how the
 message reaches the session are the command's policy (agent-box uses
 `local-router` and its message bus). There is no route notice in the chat;
-with `LOCAL_WHATSAPP_DEBUG=1`, the bridge sends `Box: ID -> SESSION (ACTION)`.
+with `LOCAL_WHATSAPP_DEBUG=router`, the bridge sends `Box: ID -> SESSION (ACTION)`.
 `/target NAME` pins one session and turns routing off; `/target auto` turns it
 back on. `status` reports `"routing": true` while it is on.
 

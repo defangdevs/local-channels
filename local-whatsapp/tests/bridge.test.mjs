@@ -219,7 +219,7 @@ for (const scenario of pairingFailures) {
   });
 }
 
-for (const debug of ['', '0', 'true', '1']) {
+for (const debug of ['', '0', 'true', '1', '*', 'receipt', 'router', 'receipt,router']) {
 for (const plain of [false, true]) {
 test(`bridge delivers ${plain ? 'plain' : 'prefixed'} text and replies with debug receipts ${JSON.stringify(debug)}`, async () => {
   const fixture = setup();
@@ -260,7 +260,7 @@ test(`bridge delivers ${plain ? 'plain' : 'prefixed'} text and replies with debu
     const outbound = readFileSync(fixture.fakeOut, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     assert.ok(outbound.every((item) => item.jid === '14155551234@s.whatsapp.net'));
     assert.ok(outbound.some((item) => item.payload.text === 'answer'));
-    assert.equal(outbound.some((item) => item.payload.text?.includes('Box: received')), debug === '1');
+    assert.equal(outbound.some((item) => item.payload.text?.includes('Box: received')), ['1', '*', 'receipt', 'receipt,router'].includes(debug));
     await waitUntil(() => JSON.parse(readFileSync(join(fixture.state, 'messages.json'), 'utf8')).messages[id].reply?.status === 'sent', 'persisted reply');
     const saved = JSON.parse(readFileSync(join(fixture.state, 'messages.json'), 'utf8'));
     assert.equal(saved.messages[id].reply.status, 'sent');
@@ -358,6 +358,29 @@ test('default mode suppresses previously queued receipts while preserving replie
     await stop(daemon);
     rmSync(fixture.dir, { recursive: true, force: true });
   }
+});
+
+test('changing debug categories suppresses only disabled queued diagnostics', async () => {
+  const fixture = setup();
+  writeFileSync(join(fixture.state, 'messages.json'), JSON.stringify({ messages: {
+    old: { id: 'old', chat: '14155551234@s.whatsapp.net', text: 'old request',
+      receivedAt: new Date().toISOString(), deliveredTo: 'route:wa-test',
+      debugAck: { text: 'Box: received old', status: 'queued' },
+      debugRoute: { text: 'Box: old -> wa-test (NEW)', status: 'queued' },
+      reply: { text: 'old answer', status: 'queued' } },
+  }, sentIds: {} }));
+  const env = { ...process.env, LOCAL_WHATSAPP_DEBUG: 'router',
+    LOCAL_WHATSAPP_STATE_DIR: fixture.state, FAKE_OUT: fixture.fakeOut,
+    LOCAL_WHATSAPP_SESSION_BIN: fixture.sessionBin };
+  const daemon = spawn(process.execPath, [join(fixture.dir, 'bridge.mjs'), 'serve'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    const saved = () => JSON.parse(readFileSync(join(fixture.state, 'messages.json'), 'utf8')).messages.old;
+    await waitUntil(() => saved().debugRoute.status === 'sent' && saved().reply.status === 'sent', 'queued route and reply');
+    assert.equal(saved().debugAck.status, 'suppressed');
+    const outbound = readFileSync(fixture.fakeOut, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(outbound.some((item) => item.payload.text === 'Box: old -> wa-test (NEW)'));
+    assert.ok(!outbound.some((item) => item.payload.text === 'Box: received old'));
+  } finally { await stop(daemon); rmSync(fixture.dir, { recursive: true, force: true }); }
 });
 
 for (const activationResult of ['true', 'false']) {
@@ -798,7 +821,7 @@ function routeFixture(script) {
   return { fixture, env, requests: () => read(requests).map((line) => JSON.parse(line)), lifecycle: () => read(lifecycle), saved };
 }
 
-for (const debug of ['', '1']) {
+for (const debug of ['', '1', '*', 'receipt', 'router', 'receipt,router']) {
 test(`route command decides the session for each message (debug ${JSON.stringify(debug)})`, async () => {
   const r = routeFixture(`printf '%s\\n' '{"session":"wa-greece","action":"NEW"}'`);
   const env = { ...r.env, LOCAL_WHATSAPP_DEBUG: debug, FAKE_INBOUND_TEXT: `@${userInfo().username} what is the VAT rate in Greece` };
@@ -825,9 +848,11 @@ test(`route command decides the session for each message (debug ${JSON.stringify
     await waitUntil(() => existsSync(r.fixture.fakeOut) && readFileSync(r.fixture.fakeOut, 'utf8').includes('24%'), 'reply sent');
     await waitUntil(() => only().replyWhatsappIds?.includes('OUT1'), 'outgoing id saved');
     const outbound = readFileSync(r.fixture.fakeOut, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-    assert.equal(outbound.some((item) => item.payload.text === `Box: ${id} -> wa-greece (NEW)`), debug === '1');
+    assert.equal(outbound.some((item) => item.payload.text === `Box: ${id} -> wa-greece (NEW)`), ['1', '*', 'router', 'receipt,router'].includes(debug));
+    assert.equal(outbound.some((item) => item.payload.text?.includes('Box: received')), ['1', '*', 'receipt', 'receipt,router'].includes(debug));
     const status = JSON.parse(spawnSync(process.execPath, [join(r.fixture.dir, 'bridge.mjs'), 'status'], { env, encoding: 'utf8' }).stdout);
     assert.equal(status.routing, true);
+    assert.deepEqual(status.debugCategories, { receipt: ['1', '*', 'receipt', 'receipt,router'].includes(debug), router: ['1', '*', 'router', 'receipt,router'].includes(debug) });
   } finally { await stop(daemon); rmSync(r.fixture.dir, { recursive: true, force: true }); }
 });
 }
