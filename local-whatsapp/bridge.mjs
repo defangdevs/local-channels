@@ -18,7 +18,11 @@ const configPath = join(dir, 'config.json');
 const codexThreadsPath = join(dir, 'codex-threads.json');
 const authPath = join(dir, 'auth');
 const command = process.argv[2];
-const debugReceipts = process.env.LOCAL_WHATSAPP_DEBUG === '1';
+const debugSetting = process.env.LOCAL_WHATSAPP_DEBUG || '';
+const debugCategories = new Set(debugSetting.split(/[\s,]+/).filter(Boolean));
+const debugReceipt = debugCategories.has('1') || debugCategories.has('*') || debugCategories.has('receipt');
+const debugRouter = debugCategories.has('1') || debugCategories.has('*') || debugCategories.has('router');
+const debugReceipts = debugReceipt || debugRouter;
 const logger = pino({ level: 'silent' });
 // LOCAL_WHATSAPP_PREFIX names the agent (default `@<linux user>`). Set it empty
 // to accept every self-chat text without a prefix.
@@ -581,7 +585,7 @@ async function serve() {
           delete message.routeRetryAt;
           message.deliveredTo = `route:${decision.session}`;
           message.routedTo = decision.session;
-          if (debugReceipts) {
+          if (debugRouter) {
             const action = typeof decision.action === 'string' ? decision.action.slice(0, 20) : '';
             message.debugRoute = { text: `Box: ${message.id} -> ${decision.session}${action ? ` (${action})` : ''}`, status: 'queued' };
           }
@@ -644,7 +648,7 @@ async function serve() {
         }
         for (const field of ['debugAck', 'debugRoute']) {
           if (entry[field]?.status !== 'queued') continue;
-          if (!debugReceipts) {
+          if (!(field === 'debugAck' ? debugReceipt : debugRouter)) {
             entry[field].status = 'suppressed';
             saveState(dir, state);
           } else {
@@ -809,7 +813,7 @@ async function serve() {
             saveState(dir, state);
             peer.write(`${JSON.stringify({ ok: true, until: new Date(state.acceptMediaUntil).toISOString() })}\n`);
           } else if (value.op === 'status') {
-            peer.write(`${JSON.stringify({ ok: true, connected, debugReceipts, resetPending: Boolean(state.resetPending), acceptMediaUntil: state.acceptMediaUntil || null, target: target(), routing: Boolean(routeCmd) && !existsSync(targetPath), pending: Object.values(state.messages).filter((entry) => !entry.reply && !entry.clearedAt).length })}\n`);
+            peer.write(`${JSON.stringify({ ok: true, connected, debugReceipts, debugCategories: { receipt: debugReceipt, router: debugRouter }, resetPending: Boolean(state.resetPending), acceptMediaUntil: state.acceptMediaUntil || null, target: target(), routing: Boolean(routeCmd) && !existsSync(targetPath), pending: Object.values(state.messages).filter((entry) => !entry.reply && !entry.clearedAt).length })}\n`);
           } else {
             peer.write(`${JSON.stringify({ ok: false, error: 'unknown operation' })}\n`);
           }
@@ -859,7 +863,7 @@ async function serve() {
               if (inbound.text === '/clear' && !state.resetPending) state.resetPending = inbound.id;
             }
             else {
-              if (debugReceipts) inbound.debugAck = { text: `Box: received ${inbound.id}.`, status: 'queued' };
+              if (debugReceipt) inbound.debugAck = { text: `Box: received ${inbound.id}.`, status: 'queued' };
             }
             if (addInbound(state, inbound)) {
               saveState(dir, state);
