@@ -792,6 +792,80 @@ class TestPeerScope(StateDirCase):
         res = self.mod.call_tool({'name': 'webhook_subscriptions', 'arguments': {}})
         self.assertNotIn('peers', json.loads(res['content'][0]['text']))
 
+    # -- ab#1144: subscribed but deaf ---------------------------------------
+    def live_peer(self, key):
+        inst = os.path.join(self.state, 'instances')
+        os.makedirs(inst, exist_ok=True)
+        p = subprocess.Popen([PYTHON, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        open(os.path.join(inst, '%s.%d.sock' % (key, p.pid)), 'w').close()
+
+    def filter_for(self, key, **entry):
+        e = {'topic': 'github:o/r', 'subscribedAt': self.mod.iso_at(self.mod.now_ms())}
+        e.update(entry)
+        self.write_json('filter.%s.json' % key, {'topics': [e]})
+
+    def test_deaf_sessions_lists_a_live_subscription_with_no_peer(self):
+        self.live_peer('healthy')
+        self.filter_for('healthy')
+        self.filter_for('deaf')
+        # Not deaf: expired, or the shared dispatch file, which has no peer by design.
+        self.filter_for('lapsed', subscribedAt=self.mod.iso_at(self.mod.now_ms() - 5 * 3600e3))
+        self.write_json('filter.dispatch.json', {'topics': [
+            {'topic': 'github:o/*', 'ttlHours': 0, 'include': {'path': 'action', 'in': ['opened']}}]})
+        rows = self.mod.deaf_sessions()
+        self.assertEqual([r['session'] for r in rows], ['deaf'])
+        self.assertEqual(rows[0]['topics'], ['github:o/r'])
+        self.assertEqual(rows[0]['pending'], 0)
+
+    def test_ls_warns_when_this_session_has_no_peer(self):
+        self.filter_for('testsess')
+        body = json.loads(self.call('webhook_subscriptions').split('\n(expired')[0])
+        self.assertIs(body['peerLive'], False)
+        self.assertIn('no live delivery peer', body['warning'])
+        self.live_peer('testsess')
+        body = json.loads(self.call('webhook_subscriptions').split('\n(expired')[0])
+        self.assertIs(body['peerLive'], True)
+        self.assertNotIn('warning', body)
+
+    def test_ls_keeps_peer_live_but_no_warning_for_a_muted_filter(self):
+        self.write_json('filter.testsess.json', {'enabled': False, 'topics': [
+            {'topic': 'github:o/r', 'subscribedAt': self.mod.iso_at(self.mod.now_ms())}]})
+        body = json.loads(self.call('webhook_subscriptions').split('\n(expired')[0])
+        self.assertIs(body['peerLive'], False)
+        self.assertNotIn('warning', body)
+
+    def test_deaf_warning_says_events_are_lost_when_the_spool_is_off(self):
+        self.assertIn('spooled in its inbox', self.mod.deaf_warning())
+        self.mod.SPOOL_ENABLED = False
+        text = self.mod.deaf_warning()
+        self.assertIn('LOST', text)
+        self.assertNotIn('inbox drains', text)
+
+    def test_cli_subscribe_warns_loudly_but_still_succeeds_with_no_peer(self):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('LOCAL_WEBHOOK_', 'CODEX_'))}
+        env.update(LOCAL_WEBHOOK_STATE_DIR=self.state, LOCAL_WEBHOOK_SESSION='deafsess',
+                   LOCAL_WEBHOOK_PORT='0')
+        r = subprocess.run([PYTHON, WEBHOOK_PY, 'subscribe', 'github:o/r'], env=env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('WARNING', r.stderr)
+        self.assertIn('no live delivery peer', r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.state, 'filter.deafsess.json')))
+        # A standing watch has no peer by design: no warning for it.
+        r = subprocess.run([PYTHON, WEBHOOK_PY, 'subscribe', 'github:o/r', '--deliver-to', 'subagent',
+                            '--when', '{"path":"action","in":["opened"]}'], env=env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('WARNING', r.stderr)
+        # status names the same state.
+        r = subprocess.run([PYTHON, WEBHOOK_PY, 'status'], env=env, capture_output=True,
+                           text=True, timeout=20)
+        st = json.loads(r.stdout)
+        self.assertIs(st['peerLive'], False)
+        self.assertEqual([d['session'] for d in st['deaf']], ['deafsess'])
+
 
 class TestFilterClaims(StateDirCase):
     """The read-only probe: does some other session already own this event?"""
@@ -3243,6 +3317,25 @@ class TestSpoolReaper(SpoolCase):
         self.mod.spool_reap()
         self.assertEqual(self.box('sessa').names(), [new])
         self.assertIn('discarded 1 spooled event(s) for session sessa', err.getvalue())
+
+    def test_expired_unread_mail_is_counted_for_status(self):
+        # ab#1144: the stderr line is read by nobody; `status` must say it.
+        self.quiet()
+        self.subscribe('sessa')
+        old = self.accept(self.env('old-1'))
+        self.accept(self.env('new-1'))
+        self.assertEqual(self.mod.spool_status()['expiredUndelivered'], 0)
+        self.age(os.path.join(self.box('sessa').new, old), self.mod.SPOOL_PEER_MAX_S + 10)
+        self.mod.spool_reap()
+        self.assertEqual(self.mod.spool_status()['expiredUndelivered'], 1)
+
+    def test_a_removed_session_is_not_counted_as_lost_mail(self):
+        self.quiet()
+        self.subscribe('gone')
+        self.accept(self.env('gone-1'))
+        os.unlink(os.path.join(self.state, 'filter.gone.json'))
+        self.mod.spool_reap()
+        self.assertEqual(self.mod.spool_status()['expiredUndelivered'], 0)
 
     def test_a_box_over_its_cap_loses_the_oldest(self):
         err = self.quiet()
