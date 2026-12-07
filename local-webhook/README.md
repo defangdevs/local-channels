@@ -81,6 +81,17 @@ GitHub / Stripe / anything ──HTTPS──> reverse proxy (Caddy, TLS)
   never subscribed received the whole bus. All three states list no topics, so
   `webhook_subscriptions` reports `filterState` (`absent` / `invalid` / `ok`)
   to say which, and warns on the two that are not an ordinary empty list.
+- **A subscription needs a peer behind it** (agent-box#1144). `subscribe` only
+  writes the filter file, and the receiver spools an accepted event for every
+  session whose filter takes it, so a session whose channel server died looks
+  subscribed while nothing delivers. `webhook_subscriptions` now reports
+  `peerLive` and adds a `warning` when this session has live topics and no live
+  peer socket; the CLI `subscribe` prints the same as a stderr `WARNING` (exit
+  stays 0, since a supervisor may subscribe before the peer is up); `status`
+  carries top-level `peerLive` and `deaf`, every session with a live
+  subscription and no live peer, with its `pending` count. A codex peer and a
+  claude-send conversation each bind a socket too, so one test covers every
+  delivery shape. A standing watch has no peer by design and is never listed.
 - All payload free-text is truncated and wrapped in `⟪UNTRUSTED:…⟫` markers,
   and every channel message is prefixed `[UNTRUSTED webhook:<source>]`.
 
@@ -948,6 +959,10 @@ spool/seen/<id>                     dedup memory (empty-ish files, mtime = when)
   item by item (`key`, `event`, `state`, `position` within its key, `deferN`,
   `deferredSince`, `ageS`). It reads the directories, so it answers the same
   whether or not the daemon is up; `ls spool/*/new` answers it too.
+  `expiredUndelivered` counts accepted events the reaper discarded unread (past
+  `LOCAL_WEBHOOK_SPOOL_PEER_MAX_S`, leased and never finished, or over the
+  per-session cap). It is persisted like `overflowDropped`, and a removed
+  session's mail is not counted: nobody was waiting for it.
 
 `LOCAL_WEBHOOK_SPOOL=off` restores the in-memory behaviour wholesale.
 

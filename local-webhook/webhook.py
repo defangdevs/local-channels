@@ -3567,10 +3567,15 @@ def resume_inbox(phase, sid, enqueue, now_s=None, live=False):
             SPOOL_INFLIGHT.discard(sid)
 
 
-def _drop_logged(q, rows, why, label):
+def _drop_logged(q, rows, why, label, lost=False):
     n = sum(1 for r in rows if q.drop(r[0]))
     if n:
         print('local-webhook: discarded %d spooled event(s) for %s — %s' % (n, label, why), file=sys.stderr)
+        if lost:
+            # ab#1144: an accepted event the session never saw. Counted on disk
+            # (like the overflow counter) so `status` can say it, because the
+            # stderr line above is read by nobody until something goes wrong.
+            _spool_expired_add(n)
     return n
 
 
@@ -3614,6 +3619,34 @@ def _spool_overflow_add(n):
         os.replace(tmp, dest)
     except OSError as e:
         print('local-webhook: cannot persist overflow counter: %s' % e, file=sys.stderr)
+
+
+def _expired_file():
+    return SPOOL_DIR.rstrip('/') + '-expired-undelivered'
+
+
+def spool_expired_total():
+    """Accepted events the inbox reaper discarded unread: older than
+    SPOOL_PEER_MAX_S, leased and never finished, or past the per-session cap.
+    Kept on disk so `status` (another process) reports what the receiver did.
+    Not a count of events dropped because the session was removed — nobody was
+    waiting for those."""
+    try:
+        with open(_expired_file()) as f:
+            return max(0, int(f.read().strip() or 0))
+    except (OSError, ValueError):
+        return 0
+
+
+def _spool_expired_add(n):
+    dest = _expired_file()
+    tmp = '%s.%d.tmp' % (dest, os.getpid())
+    try:
+        with open(tmp, 'w') as f:
+            f.write(str(spool_expired_total() + n))
+        os.replace(tmp, dest)
+    except OSError as e:
+        print('local-webhook: cannot persist expired counter: %s' % e, file=sys.stderr)
 
 
 def spool_enforce_cap():
@@ -3739,15 +3772,16 @@ def _reap_box(box, now_s):
     # holder is gone even if its pid has since been reused by a live process.
     stuck = [r for r in q.aged() if r[2] == 'cur' and now_s - r[1] > SPOOL_PEER_MAX_S]
     _drop_logged(q, stuck, 'leased by pid(s) %s past LOCAL_WEBHOOK_SPOOL_PEER_MAX_S=%d and never '
-                 'finished' % (','.join(sorted({str(r[3]) for r in stuck})), SPOOL_PEER_MAX_S), label)
+                 'finished' % (','.join(sorted({str(r[3]) for r in stuck})), SPOOL_PEER_MAX_S), label,
+                 lost=True)
     old = [r for r in rows if now_s - r[1] > SPOOL_PEER_MAX_S]
     _drop_logged(q, old, 'older than LOCAL_WEBHOOK_SPOOL_PEER_MAX_S=%d and still undelivered'
-                 % SPOOL_PEER_MAX_S, label)
+                 % SPOOL_PEER_MAX_S, label, lost=True)
     rows = [r for r in rows if r not in old]
     over = len(rows) - SPOOL_PEER_MAX_N
     if over > 0:
         _drop_logged(q, rows[:over], 'the oldest past the LOCAL_WEBHOOK_SPOOL_PEER_MAX=%d cap; '
-                     'nothing is draining it' % SPOOL_PEER_MAX_N, label)
+                     'nothing is draining it' % SPOOL_PEER_MAX_N, label, lost=True)
 
 def _spool_reaper_loop():
     while True:
@@ -3788,7 +3822,8 @@ def spool_status(now_s=None):
                        'maxBytes': CONTENT_MAX_BYTES, 'maxCount': CONTENT_MAX_N,
                        'retentionS': CONTENT_TTL_S},
            'bytes': spool_bytes() if os.path.isdir(SPOOL_DIR) else 0,
-           'maxBytes': SPOOL_MAX_BYTES, 'overflowDropped': max(SPOOL_OVERFLOW_DROPPED, spool_overflow_total())}
+           'maxBytes': SPOOL_MAX_BYTES, 'overflowDropped': max(SPOOL_OVERFLOW_DROPPED, spool_overflow_total()),
+           'expiredUndelivered': spool_expired_total()}
     if not os.path.isdir(SPOOL_DIR):
         out.update({'inbox': 0, 'dispatch': {'pending': 0, 'running': 0, 'items': []},
                     'sessions': {}, 'seen': 0})
@@ -5543,6 +5578,52 @@ def peer_roster(now=None):
     return sessions
 
 
+def deaf_sessions(now=None):
+    """Sessions that hold a live subscription but have no live delivery peer —
+    ab#1144. subscribe only writes filter.<key>.json, and the receiver fans an
+    accepted event into every session whose filter takes it, so a session whose
+    channel server died keeps looking subscribed while its inbox just grows
+    (until the reaper discards it, SPOOL_PEER_MAX_S later). The instance
+    sockets already say who is alive (peer_scopes_live, pid-checked): a codex
+    peer and a claude-send conversation both bind one too, so "no live socket
+    for the key" is the one test for every delivery shape. Read-only.
+    """
+    now = now_ms() if now is None else now
+    alive = set(peer_scopes_live())
+    spooled = (spool_status() or {}).get('sessions', {})
+    try:
+        names = sorted(os.listdir(STATE_DIR))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        if not (n.startswith('filter.') and n.endswith('.json')):
+            continue
+        key = n[len('filter.'):-len('.json')]
+        # The dispatch file is shared and has no peer by design.
+        if not key or key == 'dispatch' or key in alive:
+            continue
+        f = read_filter(os.path.join(STATE_DIR, n))
+        if not f['enabled']:
+            continue
+        live, _gone = expiry_split(f, now) if f['topicsConfigured'] else ([], [])
+        if not live:
+            continue
+        box = spooled.get(key, {})
+        row = {'session': key, 'self': key == FILTER_KEY,
+               'topics': [e['topic'] for e in live], 'pending': box.get('pending', 0)}
+        if box.get('oldestAgeS') is not None:
+            row['oldestAgeS'] = box['oldestAgeS']
+        out.append(row)
+    return out
+
+
+DEAF_WARNING = ('no live delivery peer is running for this session, so events this subscription '
+                'matches are spooled in its inbox but nothing delivers them (the reaper discards them '
+                'after LOCAL_WEBHOOK_SPOOL_PEER_MAX_S, %d s). Its channel server may have died: '
+                'restart the session so a peer reconnects and the inbox drains.' % SPOOL_PEER_MAX_S)
+
+
 def call_tool(params):
     def text(t):
         return {'content': [{'type': 'text', 'text': t}]}
@@ -5611,6 +5692,11 @@ def call_tool(params):
             # with the behaviour it warned about. What still differs is whether
             # the emptiness is a starting state or an error, so report that.
             body['filterState'] = f['state']
+            # ab#1144: a subscription is only as good as the peer behind it.
+            if FILTER_KEY:
+                body['peerLive'] = FILTER_KEY in peer_scopes_live()
+            if f['state'] == 'ok' and body['topics'] and body.get('peerLive') is False:
+                body['warning'] = DEAF_WARNING
             if f['state'] == 'invalid':
                 body['warning'] = (
                     'filter file is present but unparseable, so this session receives NOTHING. '
@@ -6885,6 +6971,10 @@ def run_cli(argv):
             'enabled': f['enabled'],
             'topicCount': len(f['topics']),
             'peers': {'live': len(roster), 'sessions': roster},
+            # ab#1144: subscribed, but nobody is listening. Own key first, then
+            # every session in that state, so a supervisor can act on it.
+            'peerLive': FILTER_KEY in peer_scopes_live() if FILTER_KEY else None,
+            'deaf': deaf_sessions(),
             'dispatchTopicCount': len(read_filter(DISPATCH_FILE)['topics']),
             'receiver': receiver_info(),
             # #60: what is waiting right now, read off the spool directories —
@@ -7030,6 +7120,13 @@ def run_cli(argv):
     print(text)
     failed = text.startswith('error: ')
     thread = codex_thread or codex_thread_from_env()
+    if (not failed and tool == 'webhook_subscribe' and args.get('deliver_to', 'session') == 'session'
+            and not (codex_peer and thread) and FILTER_KEY and FILTER_KEY not in peer_scopes_live()):
+        # ab#1144: the filter entry is written either way, and exit stays 0 (a
+        # supervisor may subscribe before the peer is up), but a subscription
+        # nothing can deliver must not read as a healthy one. A codex session
+        # starts its own peer below, so it is judged there.
+        print('local-webhook: WARNING — subscribed, but %s' % DEAF_WARNING, file=sys.stderr)
     if not failed and codex_peer and thread:
         # A codex session has no channel to attach at startup, so the peer that
         # delivers into it is started by the act of subscribing — the first
