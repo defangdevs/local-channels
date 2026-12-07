@@ -5618,10 +5618,18 @@ def deaf_sessions(now=None):
     return out
 
 
-DEAF_WARNING = ('no live delivery peer is running for this session, so events this subscription '
-                'matches are spooled in its inbox but nothing delivers them (the reaper discards them '
-                'after LOCAL_WEBHOOK_SPOOL_PEER_MAX_S, %d s). Its channel server may have died: '
+def deaf_warning():
+    """What to tell a session that is subscribed with no live peer. The advice
+    depends on the spool: with it on, the inbox keeps the events and a peer
+    that comes back drains them; with LOCAL_WEBHOOK_SPOOL=off, deliver()
+    broadcasts without keeping a copy, so they are simply lost."""
+    head = 'no live delivery peer is running for this session, so events this subscription matches '
+    if SPOOL_ENABLED:
+        return (head + 'are spooled in its inbox but nothing delivers them (the reaper discards '
+                'them after LOCAL_WEBHOOK_SPOOL_PEER_MAX_S, %d s). Its channel server may have died: '
                 'restart the session so a peer reconnects and the inbox drains.' % SPOOL_PEER_MAX_S)
+    return (head + 'are LOST: the spool is off, so nothing is kept for a peer that is not '
+            'connected. Its channel server may have died: restart the session so a peer reconnects.')
 
 
 def call_tool(params):
@@ -5695,8 +5703,10 @@ def call_tool(params):
             # ab#1144: a subscription is only as good as the peer behind it.
             if FILTER_KEY:
                 body['peerLive'] = FILTER_KEY in peer_scopes_live()
-            if f['state'] == 'ok' and body['topics'] and body.get('peerLive') is False:
-                body['warning'] = DEAF_WARNING
+            # A muted filter forwards nothing, so nothing is waiting on its peer:
+            # keep peerLive, drop the diagnosis.
+            if f['state'] == 'ok' and f['enabled'] and body['topics'] and body.get('peerLive') is False:
+                body['warning'] = deaf_warning()
             if f['state'] == 'invalid':
                 body['warning'] = (
                     'filter file is present but unparseable, so this session receives NOTHING. '
@@ -7126,7 +7136,7 @@ def run_cli(argv):
         # supervisor may subscribe before the peer is up), but a subscription
         # nothing can deliver must not read as a healthy one. A codex session
         # starts its own peer below, so it is judged there.
-        print('local-webhook: WARNING — subscribed, but %s' % DEAF_WARNING, file=sys.stderr)
+        print('local-webhook: WARNING — subscribed, but %s' % deaf_warning(), file=sys.stderr)
     if not failed and codex_peer and thread:
         # A codex session has no channel to attach at startup, so the peer that
         # delivers into it is started by the act of subscribing — the first

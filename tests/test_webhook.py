@@ -828,6 +828,20 @@ class TestPeerScope(StateDirCase):
         self.assertIs(body['peerLive'], True)
         self.assertNotIn('warning', body)
 
+    def test_ls_keeps_peer_live_but_no_warning_for_a_muted_filter(self):
+        self.write_json('filter.testsess.json', {'enabled': False, 'topics': [
+            {'topic': 'github:o/r', 'subscribedAt': self.mod.iso_at(self.mod.now_ms())}]})
+        body = json.loads(self.call('webhook_subscriptions').split('\n(expired')[0])
+        self.assertIs(body['peerLive'], False)
+        self.assertNotIn('warning', body)
+
+    def test_deaf_warning_says_events_are_lost_when_the_spool_is_off(self):
+        self.assertIn('spooled in its inbox', self.mod.deaf_warning())
+        self.mod.SPOOL_ENABLED = False
+        text = self.mod.deaf_warning()
+        self.assertIn('LOST', text)
+        self.assertNotIn('inbox drains', text)
+
     def test_cli_subscribe_warns_loudly_but_still_succeeds_with_no_peer(self):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('LOCAL_WEBHOOK_', 'CODEX_'))}
