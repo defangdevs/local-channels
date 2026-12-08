@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { userInfo } from 'node:os';
 import WebSocket from 'ws';
 import pino from 'pino';
-import { REPLY_GUIDANCE, retireConversation, attachmentNotice, receiveAttachment, cleanMediaInbox, pendingTranscription, finishTranscription, addInbound, quotedRouteMessage, cleanImageOutbox, imageReplyContent, queueImageReply, ensurePrivateDir, loadState, parseInbound, queueReply, saveState, stateDir } from './state.mjs';
+import { REPLY_GUIDANCE, retireConversation, attachmentNotice, receiveAttachment, cleanMediaInbox, pendingTranscription, finishTranscription, addInbound, quotedRouteMessage, quotedReplyOptions, cleanImageOutbox, imageReplyContent, queueImageReply, ensurePrivateDir, loadState, parseInbound, queueReply, saveState, stateDir } from './state.mjs';
 
 process.umask(0o077);
 const dir = stateDir();
@@ -675,7 +675,15 @@ async function serve() {
         if (entry.reply?.status !== 'queued') continue;
         try {
           const content = entry.reply.image ? imageReplyContent(dir, entry.reply) : { text: entry.reply.text };
-          const sent = await whatsapp.sendMessage(entry.chat, content);
+          let sent;
+          try { sent = await whatsapp.sendMessage(entry.chat, content, quotedReplyOptions(entry)); } catch (error) {
+            // A quote problem must never lose the reply: resend it plain.
+            if (!quotedReplyOptions(entry)) throw error;
+            // /clear may have retired this reply while the quoted send was pending.
+            if (entry.clearedAt || entry.reply?.status !== 'queued') continue;
+            process.stderr.write(`quoted reply failed, sending plain: ${error.message}\n`);
+            sent = await whatsapp.sendMessage(entry.chat, content);
+          }
           if (sent?.key?.id) {
             state.sentIds[`wa:${sent.key.id}`] = Date.now();
             entry.replyWhatsappIds = [...(entry.replyWhatsappIds || []), sent.key.id].slice(-20);

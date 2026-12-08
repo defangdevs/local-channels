@@ -94,14 +94,14 @@ esac
           }
           setTimeout(() => ev.emit('connection.update', { connection: 'open' }), 20);
           return 'TEST1234';
-        }, async sendMessage(jid, payload) {
+        }, async sendMessage(jid, payload, options) {
         if (payload.react && process.env.FAKE_HANG_REACTION) return new Promise(() => {});
         if (payload.react && process.env.FAKE_FAIL_REACTION) throw new Error('simulated reaction failure');
         if (payload.image && process.env.FAKE_FAIL_IMAGE) {
           appendFileSync(process.env.FAKE_FAIL_IMAGE, 'attempt\\n');
           throw new Error('simulated media upload failure');
         }
-        appendFileSync(process.env.FAKE_OUT, JSON.stringify({ jid, payload }) + '\\n');
+        appendFileSync(process.env.FAKE_OUT, JSON.stringify({ jid, payload, options }) + '\\n');
         return { key: { id: 'OUT1' } };
       } };
     }
@@ -957,4 +957,25 @@ test('quoted outgoing message is passed to routing as its original inbound id', 
     await waitUntil(() => r.requests().length > 0, 'quoted reply routed');
     assert.equal(r.requests()[0].message.reply_to_message, 'old');
   } finally { await stop(daemon); rmSync(r.fixture.dir, { recursive: true, force: true }); }
+});
+
+test('replies quote the triggering inbound message in the transport only', async () => {
+  const f = setup();
+  writeFileSync(join(f.state, 'messages.json'), JSON.stringify({ messages: {
+    m: { id: 'm', chat: '14155551234@s.whatsapp.net', text: 'request', deliveredTo: 'codex:thread',
+      reactionKey: { id: 'IN1', fromMe: true, remoteJid: '14155551234@s.whatsapp.net' }, reply: null },
+  }, sentIds: {} }));
+  const env = { ...process.env, LOCAL_WHATSAPP_STATE_DIR: f.state, FAKE_OUT: f.fakeOut,
+    LOCAL_WHATSAPP_SESSION_BIN: f.sessionBin, FAKE_INBOUND_TEXT: 'not addressed' };
+  const daemon = spawn(process.execPath, [join(f.dir, 'bridge.mjs'), 'serve'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const saved = () => JSON.parse(readFileSync(join(f.state, 'messages.json'), 'utf8')).messages.m;
+  try {
+    await waitUntil(() => existsSync(join(f.state, 'bridge.sock')), 'socket');
+    assert.equal(spawnSync(process.execPath, [join(f.dir, 'bridge.mjs'), 'reply', 'm', 'answer'], { env }).status, 0);
+    await waitUntil(() => saved().reply?.status === 'sent', 'reply');
+    const sent = readFileSync(f.fakeOut, 'utf8').trim().split('\n').map(JSON.parse).find((item) => item.payload.text === 'answer');
+    assert.equal(sent.options.quoted.key.id, 'IN1');
+    assert.equal(sent.options.quoted.message.conversation, 'request');
+    assert.equal(sent.payload.text, 'answer');
+  } finally { await stop(daemon); rmSync(f.dir, { recursive: true, force: true }); }
 });

@@ -189,3 +189,15 @@ test('quoted message references resolve only retained routed messages in the sam
   incoming.message = { imageMessage: { caption: '@box look', contextInfo: { stanzaId: 'IN1' } } };
   assert.equal(parseInbound(incoming, credentials, {}).quotedId, 'IN1');
 });
+
+test('quotedReplyOptions quotes the triggering message without touching its text', async () => {
+  const { quotedReplyOptions } = await import('../state.mjs');
+  const entry = { text: 'hello', reactionKey: { remoteJid: '1@s.whatsapp.net', id: 'ABC', fromMe: true } };
+  const opts = quotedReplyOptions(entry);
+  assert.equal(opts.quoted.key.id, 'ABC');
+  assert.equal(opts.quoted.message.conversation, 'hello');
+  assert.equal(entry.text, 'hello');
+  assert.equal(quotedReplyOptions({ text: 'x' }), undefined);
+  assert.equal(quotedReplyOptions({ ...entry, control: true }), undefined);
+  assert.equal(quotedReplyOptions({ ...entry, text: '', attachment: { kind: 'voice' } }).quoted.message.conversation, '[voice]');
+});
