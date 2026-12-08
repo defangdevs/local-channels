@@ -111,6 +111,19 @@ export function quotedRouteMessage(state, message) {
   return match?.id || null;
 }
 
+// Transport-only quote of the inbound message a reply answers. WhatsApp embeds
+// the quoted preview in the outgoing message, so it still renders if the
+// original is deleted or unavailable on a linked device. Nothing here reaches
+// the agent's text or history.
+export function quotedReplyOptions(entry) {
+  const key = entry?.reactionKey;
+  if (!key?.id || !key.remoteJid || entry.control) return undefined;
+  const label = entry.attachment ? `[${entry.attachment.kind}]` : '';
+  const preview = [entry.text, label].filter(Boolean).join(' ').slice(0, 300);
+  if (!preview) return undefined;
+  return { quoted: { key: { remoteJid: key.remoteJid, id: key.id, fromMe: true }, message: { conversation: preview } } };
+}
+
 export function addInbound(state, inbound) {
   if (state.messages[inbound.id]) return false;
   const pending = Object.values(state.messages).filter((entry) => !entry.reply && !entry.clearedAt);
