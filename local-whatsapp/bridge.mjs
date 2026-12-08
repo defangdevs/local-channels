@@ -679,6 +679,8 @@ async function serve() {
           try { sent = await whatsapp.sendMessage(entry.chat, content, quotedReplyOptions(entry)); } catch (error) {
             // A quote problem must never lose the reply: resend it plain.
             if (!quotedReplyOptions(entry)) throw error;
+            // /clear may have retired this reply while the quoted send was pending.
+            if (entry.clearedAt || entry.reply?.status !== 'queued') continue;
             process.stderr.write(`quoted reply failed, sending plain: ${error.message}\n`);
             sent = await whatsapp.sendMessage(entry.chat, content);
           }
