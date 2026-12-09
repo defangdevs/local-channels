@@ -101,7 +101,7 @@ class Engines(unittest.TestCase):
         d = router.route(self.msg, self.sessions, "b",
                          engine=router.LLMEngine(lambda: Fake(ans)))
         self.assertEqual((d["session"], d["reason"]), ("a", "engine"))
-        for bad in (42, 0, False, "", {}):
+        for bad in (42, 0, False, "", {}, None):
             d = self.route(FakeEngine({"action": "NEW_LINKS", "links": bad}))
             self.assertEqual((d["reason"], d["engine"]), ("fallback", "invalid"), bad)
         d = self.route(FakeEngine({"action": "NEW_LINKS", "links": []}))
