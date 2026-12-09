@@ -452,6 +452,8 @@ async function pair() {
         });
       });
       socket.ev.on('connection.update', async ({ qr, connection, lastDisconnect }) => {
+        // Every refreshed QR payload (about every 20 s) goes out as one stdout line so the caller can render it.
+        if (qr) process.stdout.write(`WhatsApp pairing QR: ${qr}\n`);
         if (qr && !requested) {
           requested = true;
           try {

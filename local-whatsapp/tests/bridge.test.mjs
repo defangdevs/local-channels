@@ -144,6 +144,7 @@ test('pair exits successfully when the newly linked socket closes', async () => 
     const code = await new Promise((resolve) => pair.once('close', resolve));
     assert.equal(code, 0, errors);
     assert.match(output, /TEST1234/);
+    assert.match(output, /^WhatsApp pairing QR: QR$/m);
     assert.match(output, /device linked/);
   } finally { rmSync(fixture.dir, { recursive: true, force: true }); }
 });
