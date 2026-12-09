@@ -103,7 +103,7 @@ Answer: {{"action": "CONTINUE|NEW|NEW_LINKS", "thread": "<letter or null>", "lin
 #           store it, and pass it back.
 # decision: {"action": CONTINUE|NEW|NEW_LINKS, "session": id or None,
 #            "links": [ids], "topic": str, "reason": str}
-#           reason is one of: reply-hint, no-sessions, rule-short, llm, fallback.
+#           reason is one of: reply-hint, no-sessions, rule-short, llm, engine, fallback.
 
 
 def _clip(text, n):
@@ -233,8 +233,61 @@ def parse_answer(text, letters):
             "topic": topic}
 
 
+class LLMEngine(object):
+    """The default decision engine: the prompt, candidate window and answer
+    parsing above, behind the engine contract. route(backend=B) behaves like
+    route(engine=LLMEngine(B)); the backend path stays the one callers use."""
+    name = "llm"
+
+    def __init__(self, backend, similar=None):
+        self.backend, self.similar = backend, similar
+
+    def decide(self, message, sessions, current=None, now=None):
+        backend = self.backend
+        if backend is not None and not hasattr(backend, "complete") and callable(backend):
+            backend = backend()   # a lazy backend, as route(backend=...) accepts
+        if backend is None:
+            return None           # no backend: abstain, like route() with none
+        prompt, letters = build_prompt(message, sessions, current, now, self.similar)
+        return parse_answer(backend.complete(SYSTEM, prompt), letters)
+
+
+def validate_decision(raw, ids):
+    """Check an alternative engine's answer against the host's eligible session
+    ids. Returns a clean decision dict, or None when it is unusable (the caller
+    then falls back). Unknown ids never reach the caller: CONTINUE into an
+    unknown session is rejected, unknown links are dropped, and NEW_LINKS
+    left with no links becomes NEW. "confidence" and "explanation" are passed
+    through as metadata only; the host never compares or thresholds them
+    across engines. "topic" is optional (empty means the caller derives one)."""
+    if not isinstance(raw, dict) or raw.get("action") not in ACTIONS:
+        return None
+    topic = _clip(" ".join(str(raw.get("topic") or "").split()[:6]), TOPIC_CHARS)
+    links = []
+    raw_links = raw.get("links", [])   # only an omitted field defaults
+    if not isinstance(raw_links, (list, tuple)):
+        return None
+    for x in raw_links:
+        if isinstance(x, str) and x in ids and x not in links:
+            links.append(x)
+    action = raw["action"]
+    if action == "CONTINUE":
+        sid = raw.get("session")
+        if not isinstance(sid, str) or sid not in ids:
+            return None
+        out = {"action": "CONTINUE", "session": sid, "links": [], "topic": topic}
+    elif action == "NEW_LINKS" and links:
+        out = {"action": "NEW_LINKS", "session": None, "links": links, "topic": topic}
+    else:
+        out = {"action": "NEW", "session": None, "links": [], "topic": topic}
+    for k in ("confidence", "explanation"):
+        if k in raw:
+            out[k] = raw[k]
+    return out
+
+
 def route(message, sessions, current=None, backend=None, similar=None, now=None,
-          short_rule=None):
+          short_rule=None, engine=None):
     """Route one message. Never raises for a backend failure: it returns a
     "fallback" decision instead, so the caller can always deliver the message.
 
@@ -244,6 +297,14 @@ def route(message, sessions, current=None, backend=None, similar=None, now=None,
                 is only called when a model decision is needed, so a reply hint,
                 an empty session list or the short rule never pay for a probe.
     similar     optional hook(message, sessions) -> [session ids], best first
+    engine      optional alternative decision engine: an object with
+                decide(message, eligible_sessions, current, now) -> raw decision
+                dict, or None to abstain. It runs only after the deterministic
+                steps below, sees only sessions that exist, and its answer is
+                checked by validate_decision(). Abstention, an exception or an
+                invalid answer return the same fallback as a backend failure,
+                with reason "fallback" and an "engine" note. Without it nothing
+                below changes.
     short_rule  optional (max_chars, max_gap_seconds): a message at most max_chars
                 long, within max_gap_seconds of the current session's last
                 activity, continues it without a model call. (25, 21600) cost
@@ -275,6 +336,23 @@ def route(message, sessions, current=None, backend=None, similar=None, now=None,
     fallback = ({"action": "CONTINUE", "session": current, "links": [], "topic": "", "reason": "fallback"}
                 if current is not None else
                 {"action": "NEW", "session": None, "links": [], "topic": "", "reason": "fallback"})
+    if engine is not None:
+        try:
+            raw = engine.decide(message, sessions, current, now)
+        except Exception as e:  # same rule as a backend failure
+            fallback["error"] = str(e)[:300]
+            fallback["engine"] = "error"
+            return fallback
+        try:
+            answer = validate_decision(raw, ids)
+        except Exception as e:  # a malformed answer must not drop the message
+            answer = None
+            fallback["error"] = str(e)[:300]
+        if answer is None:
+            fallback["engine"] = "abstain" if raw is None else "invalid"
+            return fallback
+        answer["reason"] = "engine"
+        return answer
     if backend is not None and not hasattr(backend, "complete") and callable(backend):
         try:
             backend = backend()
@@ -293,6 +371,23 @@ def route(message, sessions, current=None, backend=None, similar=None, now=None,
         return fallback
     answer["reason"] = "llm"
     return answer
+
+
+def shadow(message, sessions, current=None, primary=None, candidate=None, now=None):
+    """Run a candidate engine beside the live decision and report both, with
+    no side effect: route() only returns data, and this never delivers,
+    creates or wakes anything. `primary` is the live engine or backend's route()
+    keyword set, for example {"backend": b}; `candidate` is an engine. A
+    candidate failure is reported, never raised. Latency is wall-clock seconds."""
+    live = route(message, sessions, current, now=now, **(primary or {}))
+    t0 = time.time()
+    rule = (primary or {}).get("short_rule")   # same deterministic steps as live
+    shadowed = route(message, sessions, current, now=now, engine=candidate, short_rule=rule)
+    took = time.time() - t0
+    keys = ("action", "session", "links")
+    return {"live": live, "candidate": shadowed, "seconds": round(took, 3),
+            "agree": all(live.get(k) == shadowed.get(k) for k in keys),
+            "candidate_used": shadowed.get("reason") == "engine"}
 
 
 # ---------------------------------------------------------------- backends

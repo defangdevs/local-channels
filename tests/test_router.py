@@ -34,6 +34,96 @@ def session(sid, ts, text="hello", topic=None, n=1):
     return {"id": sid, "messages": msgs}
 
 
+class FakeEngine(object):
+    def __init__(self, raw=None, error=None):
+        self.raw, self.error, self.calls = raw, error, 0
+
+    def decide(self, message, sessions, current=None, now=None):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.raw
+
+
+class Engines(unittest.TestCase):
+    def setUp(self):
+        self.sessions = [session("a", 1000, "about cats", "cats"), session("b", 2000, "about taxes", "taxes")]
+        self.msg = {"text": "and dogs?", "ts": 2100}
+
+    def route(self, engine, **kw):
+        return router.route(self.msg, self.sessions, "b", engine=engine, **kw)
+
+    def test_default_engine_matches_backend_path(self):
+        for answer in ({"action": "CONTINUE", "thread": "A", "topic": "cats"},
+                       {"action": "NEW", "topic": "x"},
+                       {"action": "NEW_LINKS", "links": ["A", "B"], "topic": "y"},
+                       {"action": "CONTINUE", "thread": "Z"}, "garbage"):
+            via_backend = router.route(self.msg, self.sessions, "b", backend=Fake(answer))
+            via_engine = router.route(self.msg, self.sessions, "b",
+                                      engine=router.LLMEngine(Fake(answer)))
+            keys = ("action", "session", "links", "topic")
+            self.assertEqual([via_backend[k] for k in keys], [via_engine[k] for k in keys], answer)
+
+    def test_engine_decision_is_validated_and_tagged(self):
+        d = self.route(FakeEngine({"action": "CONTINUE", "session": "a", "confidence": 0.4,
+                                   "explanation": "cats"}))
+        self.assertEqual((d["action"], d["session"], d["reason"], d["confidence"]),
+                         ("CONTINUE", "a", "engine", 0.4))
+
+    def test_unknown_session_and_links_never_pass(self):
+        e = FakeEngine({"action": "CONTINUE", "session": "ghost"})
+        d = self.route(e)
+        self.assertEqual((d["action"], d["session"], d["reason"], d["engine"]),
+                         ("CONTINUE", "b", "fallback", "invalid"))
+        d = self.route(FakeEngine({"action": "NEW_LINKS", "links": ["ghost", "a", "a"]}))
+        self.assertEqual((d["action"], d["links"]), ("NEW_LINKS", ["a"]))
+        d = self.route(FakeEngine({"action": "NEW_LINKS", "links": ["ghost"]}))
+        self.assertEqual((d["action"], d["links"]), ("NEW", []))
+
+    def test_abstain_and_error_fall_back_like_a_backend_failure(self):
+        d = self.route(FakeEngine(None))
+        self.assertEqual((d["action"], d["session"], d["engine"]), ("CONTINUE", "b", "abstain"))
+        d = self.route(FakeEngine(error=RuntimeError("down")))
+        self.assertEqual((d["reason"], d["engine"], d["error"]), ("fallback", "error", "down"))
+        d = router.route(self.msg, [], None, engine=FakeEngine(error=RuntimeError("x")))
+        self.assertEqual(d["reason"], "no-sessions")
+
+    def test_deterministic_steps_never_reach_the_engine(self):
+        e = FakeEngine({"action": "NEW"})
+        d = router.route({"text": "yes", "reply_to": "a"}, self.sessions, "b", engine=e)
+        self.assertEqual((d["reason"], e.calls), ("reply-hint", 0))
+        d = router.route({"text": "ok", "ts": 2100}, self.sessions, "b", engine=e,
+                         short_rule=(25, 21600))
+        self.assertEqual((d["reason"], e.calls), ("rule-short", 0))
+
+    def test_lazy_backend_and_bad_links_container(self):
+        ans = {"action": "CONTINUE", "thread": "A"}
+        d = router.route(self.msg, self.sessions, "b",
+                         engine=router.LLMEngine(lambda: Fake(ans)))
+        self.assertEqual((d["session"], d["reason"]), ("a", "engine"))
+        for bad in (42, 0, False, "", {}, None):
+            d = self.route(FakeEngine({"action": "NEW_LINKS", "links": bad}))
+            self.assertEqual((d["reason"], d["engine"]), ("fallback", "invalid"), bad)
+        d = self.route(FakeEngine({"action": "NEW_LINKS", "links": []}))
+        self.assertEqual((d["action"], d["reason"]), ("NEW", "engine"))
+
+    def test_shadow_applies_the_live_short_rule(self):
+        e = FakeEngine({"action": "NEW"})
+        r = router.shadow({"text": "ok", "ts": 2100}, self.sessions, "b",
+                          {"backend": Fake({"action": "NEW"}), "short_rule": (25, 21600)}, e)
+        self.assertEqual((r["agree"], e.calls), (True, 0))
+
+    def test_shadow_has_no_effect_and_reports_disagreement(self):
+        b = Fake({"action": "CONTINUE", "thread": "B"})
+        r = router.shadow(self.msg, self.sessions, "b", {"backend": b},
+                          FakeEngine({"action": "NEW"}))
+        self.assertFalse(r["agree"])
+        self.assertEqual(r["live"]["session"], "b")
+        r = router.shadow(self.msg, self.sessions, "b", {"backend": b},
+                          FakeEngine(error=RuntimeError("down")))
+        self.assertFalse(r["candidate_used"])
+
+
 class Decisions(unittest.TestCase):
     def setUp(self):
         self.sessions = [session("a", 1000, "about cats", "cats"), session("b", 2000, "about taxes", "taxes")]

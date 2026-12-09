@@ -174,3 +174,31 @@ shows a tool item, or a blocked tool attempt, is rejected, so its answer never
 reaches the caller. Codex adds tool families over time: re-check the flags when
 the CLI is upgraded. Where inbound text is hostile, run the router as a user that
 holds no secrets beyond the harness login.
+
+## Alternative decision engines (experimental)
+
+`route(..., engine=E)` lets an optional engine make the model decision. Without
+`engine`, nothing changes: the backend path keeps its prompt, candidate window,
+rules and fallback. `LLMEngine(backend)` is that default behind the engine
+contract; a test checks that both paths return the same decisions.
+
+An engine has `decide(message, sessions, current, now)` and returns a dict
+`{"action": CONTINUE|NEW|NEW_LINKS, "session": id, "links": [ids], "topic": str}`,
+or `None` to abstain. It may add `confidence` and `explanation`; they are passed
+through as metadata and the host never compares them between engines. The host
+keeps the reply hint, empty session list and short rule ahead of the engine,
+and `validate_decision()` checks the answer: CONTINUE into an unknown session
+is rejected, unknown links are dropped, and NEW_LINKS with no links becomes NEW.
+Abstention, an exception or an invalid answer give the same fallback as a
+backend failure (CONTINUE current, or NEW), with an `engine` note
+(`abstain`, `error` or `invalid`). An engine without a topic leaves it empty, and
+the caller keeps its message-derived topic.
+
+`shadow(message, sessions, current, {"backend": b}, candidate_engine)` runs a
+candidate beside the live decision and returns both, whether they agree and
+the candidate's latency. It only returns data, so it cannot create or wake a
+session or deliver a message.
+
+Not done yet: a Jev adapter, labeled-case comparison, and any accuracy, latency
+or cost claim. Jev would need a choice question plus yes/no link judgments, and
+sends conversation text to an external service, so it stays opt-in.
