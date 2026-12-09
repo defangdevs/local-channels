@@ -39,7 +39,9 @@ private `LOCAL_WHATSAPP_STATE_DIR` to override the default
 international digits-only format and run `node bridge.mjs pair`. The bridge
 prints a short-lived pairing code. In WhatsApp on the primary phone, choose
 **Linked devices > Link a device > Link with phone number instead** and enter
-it. `pair` exits after the linked device connects. The phone number can also
+it. Each QR payload WhatsApp issues (about every 20 s) is also printed on
+stdout as a line `WhatsApp pairing QR: <payload>`, so a caller can render
+it as a QR image; later lines replace earlier ones. `pair` exits after the linked device connects. The phone number can also
 be supplied on stdin. The number is needed only for pairing, not for later
 service starts.
 
