@@ -7125,11 +7125,26 @@ def run_cli(argv):
     if tool not in ('webhook_subscriptions', 'webhook_mute', 'webhook_unmute') and 'topic' not in args:
         die('%s needs a TOPIC\n\n%s' % (cmd, CLI_USAGE))
 
+    thread = codex_thread or codex_thread_from_env()
+    peer = None
+    if (tool == 'webhook_subscribe' and codex_peer and thread
+            and args.get('deliver_to', 'session') == 'session'):
+        # Establish the delivery peer BEFORE accepting the subscription (#167).
+        # A stored filter entry with no peer behind it looks like ownership
+        # (agentbox --claim) while delivering nothing, so a peer that cannot
+        # start refuses the subscribe: exit 1 and nothing written, leaving any
+        # existing entry untouched. The peer reads the filter on each event, so
+        # it does not need the entry to exist first. Argument errors found by
+        # call_tool below still win; an idle peer exits on its own.
+        peer = ensure_codex_peer(thread)
+        if peer['state'] == 'failed':
+            print('error: subscription NOT stored: codex delivery cannot be wired: %s'
+                  % peer['error'], file=sys.stderr)
+            sys.exit(1)
     res = call_tool({'name': tool, 'arguments': args})
     text = '\n'.join(c['text'] for c in res['content'])
     print(text)
     failed = text.startswith('error: ')
-    thread = codex_thread or codex_thread_from_env()
     if (not failed and tool == 'webhook_subscribe' and args.get('deliver_to', 'session') == 'session'
             and not (codex_peer and thread) and FILTER_KEY and FILTER_KEY not in peer_scopes_live()):
         # ab#1144: the filter entry is written either way, and exit stays 0 (a
@@ -7144,15 +7159,8 @@ def run_cli(argv):
         # to deliver. A "subagent" watch is not delivered into THIS session, so
         # it needs no peer.
         if tool == 'webhook_subscribe' and args.get('deliver_to', 'session') == 'session':
-            r = ensure_codex_peer(thread)
-            if r['state'] == 'failed':
-                # Not fatal to the subscription — the filter entry is written
-                # and a later subscribe (or a supervisor) can still bring the
-                # peer up — but it must be loud: the events would otherwise go
-                # nowhere and look subscribed.
-                print('local-webhook: WARNING — subscribed, but codex delivery is NOT wired: %s'
-                      % r['error'], file=sys.stderr)
-            elif r['state'] == 'running':
+            r = peer
+            if r['state'] == 'running':
                 print('codex delivery: peer already running for thread %s (pid %d)'
                       % (r['thread'], r['pid']))
             else:
