@@ -5336,7 +5336,9 @@ class TestEndToEnd(EndToEndCase):
         self.assertFalse(os.path.exists(os.path.join(self.state, 'filter.nocodex.json')))
 
         # A renewal whose peer cannot be wired must leave the stored entry as it was.
-        ok = self.cli('subscribe', 'o/r', '--note', 'first', session='renew', extra_env=env)
+        fake = CodexFake(self.state)
+        ok = self.cli('subscribe', 'o/r', '--note', 'first', session='renew',
+                      extra_env={'CODEX_THREAD_ID': 'thr-x', 'LOCAL_WEBHOOK_CODEX_BIN': fake.path})
         self.assertEqual(ok.returncode, 0, ok.stderr)
         fpath = os.path.join(self.state, 'filter.renew.json')
         with open(fpath, 'rb') as fh:
