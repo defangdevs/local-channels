@@ -96,6 +96,20 @@ class Engines(unittest.TestCase):
                          short_rule=(25, 21600))
         self.assertEqual((d["reason"], e.calls), ("rule-short", 0))
 
+    def test_lazy_backend_and_bad_links_container(self):
+        ans = {"action": "CONTINUE", "thread": "A"}
+        d = router.route(self.msg, self.sessions, "b",
+                         engine=router.LLMEngine(lambda: Fake(ans)))
+        self.assertEqual((d["session"], d["reason"]), ("a", "engine"))
+        d = self.route(FakeEngine({"action": "NEW_LINKS", "links": 42}))
+        self.assertEqual((d["reason"], d["engine"]), ("fallback", "invalid"))
+
+    def test_shadow_applies_the_live_short_rule(self):
+        e = FakeEngine({"action": "NEW"})
+        r = router.shadow({"text": "ok", "ts": 2100}, self.sessions, "b",
+                          {"backend": Fake({"action": "NEW"}), "short_rule": (25, 21600)}, e)
+        self.assertEqual((r["agree"], e.calls), (True, 0))
+
     def test_shadow_has_no_effect_and_reports_disagreement(self):
         b = Fake({"action": "CONTINUE", "thread": "B"})
         r = router.shadow(self.msg, self.sessions, "b", {"backend": b},

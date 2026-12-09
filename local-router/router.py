@@ -243,8 +243,13 @@ class LLMEngine(object):
         self.backend, self.similar = backend, similar
 
     def decide(self, message, sessions, current=None, now=None):
+        backend = self.backend
+        if backend is not None and not hasattr(backend, "complete") and callable(backend):
+            backend = backend()   # a lazy backend, as route(backend=...) accepts
+        if backend is None:
+            return None           # no backend: abstain, like route() with none
         prompt, letters = build_prompt(message, sessions, current, now, self.similar)
-        return parse_answer(self.backend.complete(SYSTEM, prompt), letters)
+        return parse_answer(backend.complete(SYSTEM, prompt), letters)
 
 
 def validate_decision(raw, ids):
@@ -259,7 +264,10 @@ def validate_decision(raw, ids):
         return None
     topic = _clip(" ".join(str(raw.get("topic") or "").split()[:6]), TOPIC_CHARS)
     links = []
-    for x in raw.get("links") or []:
+    raw_links = raw.get("links") or []
+    if not isinstance(raw_links, (list, tuple)):
+        return None
+    for x in raw_links:
         if isinstance(x, str) and x in ids and x not in links:
             links.append(x)
     action = raw["action"]
@@ -335,7 +343,11 @@ def route(message, sessions, current=None, backend=None, similar=None, now=None,
             fallback["error"] = str(e)[:300]
             fallback["engine"] = "error"
             return fallback
-        answer = validate_decision(raw, ids)
+        try:
+            answer = validate_decision(raw, ids)
+        except Exception as e:  # a malformed answer must not drop the message
+            answer = None
+            fallback["error"] = str(e)[:300]
         if answer is None:
             fallback["engine"] = "abstain" if raw is None else "invalid"
             return fallback
@@ -369,7 +381,8 @@ def shadow(message, sessions, current=None, primary=None, candidate=None, now=No
     candidate failure is reported, never raised. Latency is wall-clock seconds."""
     live = route(message, sessions, current, now=now, **(primary or {}))
     t0 = time.time()
-    shadowed = route(message, sessions, current, now=now, engine=candidate)
+    rule = (primary or {}).get("short_rule")   # same deterministic steps as live
+    shadowed = route(message, sessions, current, now=now, engine=candidate, short_rule=rule)
     took = time.time() - t0
     keys = ("action", "session", "links")
     return {"live": live, "candidate": shadowed, "seconds": round(took, 3),
