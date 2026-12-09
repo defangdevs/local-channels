@@ -1229,6 +1229,7 @@ the same as for `emit`: the state directory's file permissions.
 | `LOCAL_WEBHOOK_CODEX_QUEUE_TIMEOUT` | `30` | seconds before one `codex queue` call is abandoned |
 | `LOCAL_WEBHOOK_CODEX_FAIL_MAX` | `3` | consecutive `codex queue` failures before the peer gives up |
 | `LOCAL_WEBHOOK_CLAUDE_DELIVERY` | — | `send` = this Claude session has no channel (a Remote Control daemon conversation): deliver each event through Claude Code's cross-session inbox with a one-shot `claude -p` instead of a channel notification. Never set it in a session that has the channel, or every event arrives twice |
+| `LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED` | — | `1` = allow `send` delivery although it cannot confirm the conversation saw the message. `SendMessage` success only means enqueued: a recipient in a different permission mode holds the message, and the relay has exited before the notice arrives (#163). Without it `send` refuses and the event stays spooled |
 | `LOCAL_WEBHOOK_CLAUDE_TARGET` | the parent Claude process's `messagingSocketPath` | the Claude messaging socket to send to |
 | `LOCAL_WEBHOOK_CLAUDE_BIN` | `claude` | the Claude CLI that runs the relay |
 | `LOCAL_WEBHOOK_CLAUDE_SEND_MODEL` | `haiku` | model of the relay call |

@@ -2121,6 +2121,15 @@ def run_codex_peer():
 #     teammate, which is weaker than the channel's data framing. The
 #     [UNTRUSTED webhook:...] prefix travels inside the text for that reason.
 CLAUDE_SEND = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_DELIVERY') or '').strip().lower() == 'send'
+# SendMessage's success result only means the message was ENQUEUED (issue #163).
+# A recipient whose permission mode differs from the relay's holds the message
+# and says so later, in a conversation this one-shot relay has already left, so
+# nothing here can tell "accepted" from "held". Reporting that as delivered
+# acknowledges events the conversation never saw. Without this explicit
+# acknowledgement the relay therefore refuses to send, and the event stays
+# spooled instead of being counted as handled.
+CLAUDE_SEND_UNCONFIRMED_OK = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED') or '').strip().lower() in (
+    '1', 'true', 'yes', 'on')
 CLAUDE_BIN = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_BIN') or '').strip() or 'claude'
 CLAUDE_SEND_MODEL = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_MODEL') or '').strip() or 'haiku'
 CLAUDE_SEND_TIMEOUT_S = max(10, _int_env('LOCAL_WEBHOOK_CLAUDE_SEND_TIMEOUT', default=120))
@@ -2238,6 +2247,10 @@ def claude_send(text, target=None):
     payload. The child gets no MCP servers (so it cannot start a second peer
     for this session and claim its work twice), no shell and no file tools.
     """
+    if not CLAUDE_SEND_UNCONFIRMED_OK:
+        return False, ('Claude inbox delivery cannot confirm that the conversation accepted the message '
+                       '(a recipient in another permission mode holds it); set '
+                       'LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1 to submit anyway (issue #163)')
     target = claude_target_socket() if target is None else target
     reason = claude_socket_invalid_reason(target)
     if reason:
@@ -2272,15 +2285,16 @@ def claude_send(text, target=None):
     return True, ''
 
 
-CLAUDE_STATS = {'delivered': 0, 'failed': 0, 'lastAt': 0, 'lastError': ''}
+CLAUDE_STATS = {'submitted': 0, 'failed': 0, 'lastAt': 0, 'lastError': ''}
 
 
 def claude_deliver(text, meta):
     ok, detail = claude_send(text)
     CLAUDE_STATS['lastAt'] = now_ms()
     if ok:
-        CLAUDE_STATS['delivered'] += 1
-        print('local-webhook: sent %s delivery to the Claude inbox' % meta.get('source', '?'),
+        CLAUDE_STATS['submitted'] += 1
+        print('local-webhook: submitted %s delivery to the Claude inbox (not confirmed as seen)'
+              % meta.get('source', '?'),
               file=sys.stderr)
     else:
         CLAUDE_STATS['failed'] += 1
