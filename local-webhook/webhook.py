@@ -5962,6 +5962,11 @@ def call_tool(params):
                         'failures-only CI brake; that policy now belongs to whoever configures the '
                         'watch. For delivery into THIS session instead, which needs no rules, drop '
                         'deliver_to:"subagent".' % topic)
+            if params.get('validate_only'):
+                # Every argument check above has passed and nothing is written:
+                # the CLI asks this BEFORE it replaces a codex delivery peer, so
+                # a request call_tool would reject cannot retarget the peer.
+                return text('ok')
             if idx >= 0:
                 # Re-subscribe = renew: the TTL clock restarts even if nothing changed.
                 e = {**f['topics'][idx], 'subscribedAt': now_iso}
@@ -6773,7 +6778,10 @@ source or for everything: name a key or a prefix.
 
 In a CODEX session, subscribe also starts the small detached peer that delivers
 into it: codex has no channel to attach at startup, so `codex queue` carries
-each event in as a message at the next turn boundary. It stops itself once no
+each event in as a message at the next turn boundary. If that peer cannot
+start, subscribe exits 1 and stores NO subscription (a failed renewal leaves
+the existing entry unchanged); --no-codex-peer and --deliver-to subagent keep
+their behaviour. It stops itself once no
 live subscription is left. `status` reports the thread and the peer, which is
 where to look when subscriptions seem healthy but nothing arrives.
 
@@ -7136,6 +7144,13 @@ def run_cli(argv):
         # existing entry untouched. The peer reads the filter on each event, so
         # it does not need the entry to exist first. Argument errors found by
         # call_tool below still win; an idle peer exits on its own.
+        # Arguments are validated side-effect-free first, so a request that
+        # call_tool would reject (a zero TTL, say) cannot replace a working peer.
+        pre = call_tool({'name': tool, 'arguments': args, 'validate_only': True})
+        pre_text = '\n'.join(c['text'] for c in pre['content'])
+        if pre_text.startswith('error: '):
+            print(pre_text)
+            sys.exit(1)
         peer = ensure_codex_peer(thread)
         if peer['state'] == 'failed':
             print('error: subscription NOT stored: codex delivery cannot be wired: %s'

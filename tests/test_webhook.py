@@ -5337,6 +5337,7 @@ class TestEndToEnd(EndToEndCase):
 
         # A renewal whose peer cannot be wired must leave the stored entry as it was.
         fake = CodexFake(self.state)
+        self.addCleanup(self.reap_codex_peer, 'renew')
         ok = self.cli('subscribe', 'o/r', '--note', 'first', session='renew',
                       extra_env={'CODEX_THREAD_ID': 'thr-x', 'LOCAL_WEBHOOK_CODEX_BIN': fake.path})
         self.assertEqual(ok.returncode, 0, ok.stderr)
@@ -5349,6 +5350,13 @@ class TestEndToEnd(EndToEndCase):
         self.assertEqual(bad.returncode, 1, bad.stderr)
         with open(fpath, 'rb') as fh:
             self.assertEqual(fh.read(), before)
+
+        # A request call_tool rejects must not retarget the working peer.
+        peer_before = self.codex_peer_record('renew')
+        rej = self.cli('subscribe', 'o/r', '--ttl', '0', '--codex-thread', 'thr-y', session='renew',
+                       extra_env={'CODEX_THREAD_ID': 'thr-x', 'LOCAL_WEBHOOK_CODEX_BIN': fake.path})
+        self.assertEqual(rej.returncode, 1, rej.stderr)
+        self.assertEqual(self.codex_peer_record('renew'), peer_before)
 
     def test_a_claude_session_is_untouched_by_codex_support(self):
         # No codex thread in the environment => no peer, no extra output: the

@@ -1050,6 +1050,13 @@ then `CODEX_THREAD_ID`, then `CODEX_SESSION_ID`. `--codex-thread ID` overrides
 all three; `--no-codex-peer` writes the subscription and starts nothing, for a
 supervisor that runs `webhook.py codex-peer --thread <id>` itself.
 
+If the peer cannot start (no `codex` binary, a dead thread), `subscribe` exits 1
+with `subscription NOT stored` and writes nothing; a failed renewal leaves the
+existing entry as it was. `--no-codex-peer` and `--deliver-to subagent` keep
+their current behaviour: they never start a peer, so they never refuse for one.
+Arguments are validated before the peer is touched, so a rejected request
+(`--ttl 0`, say) does not retarget a working peer.
+
 Subscribing again with a **different** thread retargets the peer (one session,
 one filter, one peer); `--deliver-to subagent` starts none, since a standing
 watch is not delivered into this session at all.
