@@ -101,8 +101,11 @@ class Engines(unittest.TestCase):
         d = router.route(self.msg, self.sessions, "b",
                          engine=router.LLMEngine(lambda: Fake(ans)))
         self.assertEqual((d["session"], d["reason"]), ("a", "engine"))
-        d = self.route(FakeEngine({"action": "NEW_LINKS", "links": 42}))
-        self.assertEqual((d["reason"], d["engine"]), ("fallback", "invalid"))
+        for bad in (42, 0, False, "", {}):
+            d = self.route(FakeEngine({"action": "NEW_LINKS", "links": bad}))
+            self.assertEqual((d["reason"], d["engine"]), ("fallback", "invalid"), bad)
+        d = self.route(FakeEngine({"action": "NEW_LINKS", "links": []}))
+        self.assertEqual((d["action"], d["reason"]), ("NEW", "engine"))
 
     def test_shadow_applies_the_live_short_rule(self):
         e = FakeEngine({"action": "NEW"})

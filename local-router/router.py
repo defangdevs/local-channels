@@ -264,7 +264,9 @@ def validate_decision(raw, ids):
         return None
     topic = _clip(" ".join(str(raw.get("topic") or "").split()[:6]), TOPIC_CHARS)
     links = []
-    raw_links = raw.get("links") or []
+    raw_links = raw.get("links", [])   # only an omitted field defaults
+    if raw_links is None:
+        raw_links = []
     if not isinstance(raw_links, (list, tuple)):
         return None
     for x in raw_links:
