@@ -33,6 +33,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shutil
 import string
 import subprocess
@@ -515,6 +516,85 @@ class CodexCLI(object):
         return text
 
 
+class AntigravityCLI(object):
+    """Use the signed-in agy CLI with a fresh, restricted routing agent."""
+    name = "agy"
+    AGENT = "local-router-decision"
+    SETTINGS = {
+        "toolPermission": "strict",
+        "allowNonWorkspaceAccess": False,
+        "useG1Credits": False,
+        "permissions": {"deny": [
+            "read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
+            "read_url(*)", "execute_url(*)",
+        ]},
+    }
+
+    def __init__(self, model="gemini-4-hydrogen-low", timeout=45, binary="agy"):
+        self.model, self.timeout, self.binary = model, timeout, binary
+
+    def run_turn(self, cwd, request):
+        argv = [self.binary, "--agent", self.AGENT, "--model", self.model,
+                "--disable-slash-commands", "--settings", json.dumps(self.SETTINGS),
+                "--input-format", "stream-json", "--output-format", "stream-json"]
+        deadline = time.monotonic() + self.timeout
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, cwd=cwd) as process:
+            try:
+                # agy sends init before it reads stdin. Refuse to give it a
+                # message if it fell back to a different agent.
+                startup = b""
+                while b"\n" not in startup:
+                    ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                    if not ready:
+                        raise RuntimeError("agy timed out before initialization")
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    if not chunk or len(startup) + len(chunk) > 65536:
+                        raise RuntimeError("agy did not initialize the routing agent")
+                    startup += chunk
+                first, output = startup.split(b"\n", 1)
+                event = json.loads(first)
+                if event.get("event") != "init" or event.get("init", {}).get("agent") != self.AGENT:
+                    raise RuntimeError("agy did not initialize the routing agent")
+                rest, _ = process.communicate((json.dumps(request) + "\n").encode(),
+                                              timeout=max(0, deadline - time.monotonic()))
+                return process.returncode, output + rest
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def complete(self, system, prompt):
+        request = {"event": "user", "message": {"content": prompt}}
+        with tempfile.TemporaryDirectory() as cwd:
+            agents = os.path.join(cwd, ".agents", "agents")
+            os.makedirs(agents)
+            # A custom agent removes the file, terminal, browser and MCP tools
+            # from the request. agy still exposes its own task bookkeeping tool;
+            # any tool step makes the response unusable for routing.
+            with open(os.path.join(agents, self.AGENT + ".md"), "w", encoding="utf-8") as f:
+                f.write("---\nname: %s\ndescription: Route an incoming message.\n"
+                        "tools: []\nsubagent: false\ncommandExecutionPolicy: \"off\"\n---\n%s\n"
+                        % (self.AGENT, system))
+            returncode, output = self.run_turn(cwd, request)
+        result = None
+        for line in output.splitlines():
+            event = json.loads(line)
+            kind = event.get("event")
+            if kind == "step_update":
+                step = event.get("step_update", {}).get("step_type")
+                if step not in ("user_input", "agent_response", "error_message"):
+                    raise RuntimeError("agy sent an unexpected step during routing: %s" % step)
+            elif kind == "result":
+                result = event.get("result")
+        if returncode or not result or result.get("status") != "SUCCESS":
+            detail = (result or {}).get("error") or "no successful result"
+            raise RuntimeError("agy routing failed: %s" % str(detail)[:200])
+        response = result.get("response")
+        if not isinstance(response, str) or not response.strip():
+            raise RuntimeError("agy returned an empty routing response")
+        return response
+
+
 def _post_json(url, headers, body, timeout):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers=dict(headers, **{"content-type": "application/json"}))
@@ -566,12 +646,14 @@ class OpenAICompatible(object):
         return r["choices"][0]["message"]["content"] or ""
 
 
-BACKENDS = {"claude": ClaudeCLI, "codex": CodexCLI, "anthropic": AnthropicAPI, "openai": OpenAICompatible}
+BACKENDS = {"claude": ClaudeCLI, "codex": CodexCLI, "agy": AntigravityCLI,
+            "anthropic": AnthropicAPI, "openai": OpenAICompatible}
 
 # Probe order used by auto_backend() when the caller gives none. Haiku and
 # gpt-6-luna tied on accuracy (90% vs 90% on WildChat); claude goes first
-# because its calls are far smaller. Which order a deployment uses is policy.
-DEFAULT_ORDER = ("claude", "codex")
+# because its calls are far smaller. Hydrogen is the more expensive fallback.
+# Which order a deployment uses is policy.
+DEFAULT_ORDER = ("claude", "codex", "agy")
 
 
 def probe(backend):
@@ -588,7 +670,7 @@ def auto_backend(order=DEFAULT_ORDER, **kwargs):
     call succeeds, or None. kwargs: {name: {constructor args}}."""
     for name in order:
         cls = BACKENDS[name]
-        if name in ("claude", "codex") and not shutil.which((kwargs.get(name) or {}).get("binary", name)):
+        if name in DEFAULT_ORDER and not shutil.which((kwargs.get(name) or {}).get("binary", name)):
             continue
         b = cls(**(kwargs.get(name) or {}))
         if probe(b):
@@ -602,7 +684,7 @@ CLI_USAGE = """local-router %s
 
   router.py route [--backend NAME] [--model M] [--short-rule CHARS,SECONDS] < request.json
       request: {"message": {...}, "sessions": [...], "current": "id or null"}
-      prints the decision JSON. --backend auto (default) probes claude then codex.
+      prints the decision JSON. --backend auto probes claude, codex, then agy.
   router.py probe [--backend NAME] [--model M]
       exit 0 when that backend answers a real call.
   router.py prompt < request.json

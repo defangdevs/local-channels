@@ -325,6 +325,73 @@ class Backends(unittest.TestCase):
                                               claude={"binary": "no-such-claude-binary"},
                                               codex={"binary": "no-such-codex-binary"}))
 
+    def test_auto_backend_uses_agy_after_the_other_harnesses(self):
+        from unittest.mock import patch
+
+        seen = []
+        def probe(backend):
+            seen.append(backend.name)
+            return backend.name == "agy"
+        with patch.object(router.shutil, "which", return_value=True), patch.object(router, "probe", probe):
+            backend = router.auto_backend()
+        self.assertEqual(seen, ["claude", "codex", "agy"])
+        self.assertEqual(backend.model, "gemini-4-hydrogen-low")
+
+    def test_auto_backend_skips_agy_when_a_cheaper_harness_answers(self):
+        from unittest.mock import patch
+
+        with patch.object(router.shutil, "which", return_value=True), patch.object(router, "probe") as probe:
+            probe.side_effect = lambda backend: backend.name == "codex"
+            self.assertEqual(router.auto_backend().name, "codex")
+            self.assertEqual([c.args[0].name for c in probe.call_args_list], ["claude", "codex"])
+
+
+class Antigravity(unittest.TestCase):
+    def fake_agy(self, agent="local-router-decision", step="agent_response", status="SUCCESS"):
+        from pathlib import Path
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "agy"
+        received = path.with_suffix(".stdin")
+        path.write_text("#!%s\n" % sys.executable + """
+import json, sys
+from pathlib import Path
+argv = sys.argv
+assert argv[argv.index("--model") + 1] == "gemini-4-hydrogen-low"
+assert "private prompt" not in argv
+assert not json.loads(argv[argv.index("--settings") + 1])["useG1Credits"]
+agent = Path(".agents/agents/local-router-decision.md").read_text()
+assert "tools: []\\n" in agent and agent.endswith("router system\\n")
+print(json.dumps({"event": "init", "init": {"agent": %r}}), flush=True)
+request = sys.stdin.read()
+Path(%r).write_text(request)
+print(json.dumps({"event": "step_update", "step_update": {"step_type": %r}}))
+print(json.dumps({"event": "result", "result": {"status": %r, "response": '{"ok": true}'}}))
+""" % (agent, str(received), step, status), encoding="utf-8")
+        path.chmod(0o755)
+        return router.AntigravityCLI(binary=str(path), timeout=5), received
+
+    def test_uses_stdin_and_a_restricted_agent(self):
+        backend, received = self.fake_agy()
+        self.assertEqual(backend.complete("router system", "private prompt"), '{"ok": true}')
+        self.assertEqual(json.loads(received.read_text())["message"]["content"], "private prompt")
+
+    def test_never_sends_the_prompt_to_an_unrestricted_agent(self):
+        backend, received = self.fake_agy(agent="default")
+        with self.assertRaisesRegex(RuntimeError, "did not initialize"):
+            backend.complete("router system", "private prompt")
+        self.assertFalse(received.exists() and received.read_text())
+
+    def test_rejects_tool_steps_and_failed_turns(self):
+        for key, value, error in (("step", "run_command", "unexpected step"),
+                                  ("status", "ERROR", "routing failed")):
+            with self.subTest(key=key):
+                backend, _ = self.fake_agy(**{key: value})
+                with self.assertRaisesRegex(RuntimeError, error):
+                    backend.complete("router system", "prompt")
+
 
 class CLI(unittest.TestCase):
     def run_cli(self, args, request):

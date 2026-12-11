@@ -112,7 +112,7 @@ sessions = [
         {"role": "user", "text": "translate 'good morning' to Spanish", "ts": 1731500000, "topic": "Spanish translation"},
         {"role": "assistant", "text": "Buenos días.", "ts": 1731500005}]},
 ]
-backend = router.auto_backend()          # first of claude, codex that answers a probe call
+backend = router.auto_backend()          # first of claude, codex, agy that answers a probe call
 d = router.route({"text": "and in French?", "ts": 1731500300}, sessions, current="s2", backend=backend)
 # {"action": "CONTINUE", "session": "s2", "links": [], "topic": "French translation", "reason": "llm"}
 ```
@@ -127,7 +127,7 @@ field when the backend failed.
 ### CLI
 
 ```sh
-python3 router.py route [--backend auto|claude|codex|anthropic|openai|none] [--model M] \
+python3 router.py route [--backend auto|claude|codex|agy|anthropic|openai|none] [--model M] \
                         [--short-rule 25,21600] < request.json
 python3 router.py prompt < request.json      # show the prompt, no model call
 python3 router.py probe --backend claude      # exit 0 when the backend answers
@@ -141,13 +141,14 @@ python3 router.py probe --backend claude      # exit 0 when the backend answers
 |---|---|---|---|
 | `claude` | `ClaudeCLI(model="haiku")` | the signed-in `claude` CLI | runs with `--tools "" --setting-sources project --disable-slash-commands --system-prompt` in an empty directory |
 | `codex` | `CodexCLI(model="gpt-6-luna", codex_home=None)` | the signed-in `codex` CLI | read-only sandbox and an ephemeral session. Pass `codex_home` (a directory that holds only `auth.json`) to keep the user's global `AGENTS.md` out of each call |
+| `agy` | `AntigravityCLI(model="gemini-4-hydrogen-low")` | the signed-in Antigravity CLI | temporary routing agent with a restricted tool set and AI credit overages disabled |
 | `anthropic` | `AnthropicAPI(model="claude-haiku-5-5")` | `ANTHROPIC_API_KEY` | Messages API, low effort |
 | `openai` | `OpenAICompatible(model, base_url)` | `OPENAI_API_KEY` (optional) | any `/v1/chat/completions` endpoint: hosted providers, vLLM, llama.cpp, Ollama |
 | | `CommandBackend(argv)` | — | any command that reads the prompt on stdin |
 
 `probe(backend)` sends one tiny real call. Local status commands do not prove
 that auth works: `claude auth status` reports "logged in" for any key value.
-`auto_backend(order=("claude", "codex"))` returns the first backend that passes.
+`auto_backend(order=("claude", "codex", "agy"))` returns the first backend that passes.
 
 ## Safety
 
@@ -158,7 +159,9 @@ worst result of a prompt injection is one misrouted message: the answer must be
 one of three actions plus letters that map to known sessions. Anything else
 becomes a fallback.
 
-The routing call gets no tools. `claude -p` runs with `--tools ""`. `codex exec`
+Routing uses text-only responses. `agy` selects a temporary agent with an
+empty tool allowlist. Antigravity still exposes its internal task bookkeeping
+tool, and the router rejects any tool step. `claude -p` runs with `--tools ""`. `codex exec`
 runs with `--ignore-user-config` (no MCP servers or plugins from the user's
 config) and with its shell, unified-exec, code-mode, image-viewing, apps, browser,
 computer-use and web-search tools turned off, because its read-only sandbox blocks writes but
