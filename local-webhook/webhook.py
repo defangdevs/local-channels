@@ -2242,6 +2242,10 @@ CLAUDE_SEND_UNCONFIRMED_OK = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIR
 # not try to work out the target's mode from its argv or settings files.
 CLAUDE_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions', 'auto')
 CLAUDE_SEND_MODE = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_MODE') or '').strip() or 'dontAsk'
+CLAUDE_SEND_MODE_ERROR = (
+    None if CLAUDE_SEND_MODE in CLAUDE_PERMISSION_MODES else
+    'LOCAL_WEBHOOK_CLAUDE_SEND_MODE=%r is not a Claude permission mode (expected one of %s)'
+    % (CLAUDE_SEND_MODE, ', '.join(CLAUDE_PERMISSION_MODES)))
 CLAUDE_BIN = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_BIN') or '').strip() or 'claude'
 CLAUDE_SEND_MODEL = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_MODEL') or '').strip() or 'haiku'
 CLAUDE_SEND_TIMEOUT_S = max(10, _int_env('LOCAL_WEBHOOK_CLAUDE_SEND_TIMEOUT', default=120))
@@ -2363,9 +2367,8 @@ def claude_send(text, target=None):
         return False, ('Claude inbox delivery cannot confirm that the conversation accepted the message '
                        '(a recipient in another permission mode holds it); set '
                        'LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1 to submit anyway (issue #163)')
-    if CLAUDE_SEND_MODE not in CLAUDE_PERMISSION_MODES:
-        return False, ('LOCAL_WEBHOOK_CLAUDE_SEND_MODE=%r is not a Claude permission mode (expected one of %s)'
-                       % (CLAUDE_SEND_MODE, ', '.join(CLAUDE_PERMISSION_MODES)))
+    if CLAUDE_SEND_MODE_ERROR:
+        return False, CLAUDE_SEND_MODE_ERROR
     target = claude_target_socket() if target is None else target
     reason = claude_socket_invalid_reason(target)
     if reason:
@@ -6417,6 +6420,9 @@ def deliver(handler, body):
         # nothing would keep the refused event for a retry: do not 200 it.
         return done(503, 'Claude inbox delivery without the durable spool requires '
                          'LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1 (issue #163)')
+    if not SPOOL_ENABLED and CLAUDE_SEND and CLAUDE_SEND_MODE_ERROR:
+        # Every relay would fail, and with no spool nothing keeps the event.
+        return done(503, CLAUDE_SEND_MODE_ERROR)
     if not SPOOL_ENABLED:
         accepted_ms = now_ms()
         accepted_order = time.monotonic_ns()
@@ -7371,6 +7377,9 @@ def main(argv=None):
         # refuse each delivery and, with no spool, nothing would keep it (#163).
         print('local-webhook: Claude inbox delivery without the durable spool requires '
               'LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1; exiting', file=sys.stderr)
+        sys.exit(1)
+    if not RECEIVER_ONLY and CLAUDE_SEND and not SPOOL_ENABLED and CLAUDE_SEND_MODE_ERROR:
+        print('local-webhook: %s; exiting' % CLAUDE_SEND_MODE_ERROR, file=sys.stderr)
         sys.exit(1)
     if not RECEIVER_ONLY:
         start_peer()

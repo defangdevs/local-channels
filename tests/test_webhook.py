@@ -5497,10 +5497,12 @@ class TestClaudeSendEndToEnd(EndToEndCase):
         self.addCleanup(srv.close)
         return path
 
-    def run_case(self, unconfirmed):
+    def run_case(self, unconfirmed, mode=None):
         fake = ClaudeFake(self.state)
         extra = {'LOCAL_WEBHOOK_CLAUDE_DELIVERY': 'send', 'LOCAL_WEBHOOK_CLAUDE_BIN': fake.path,
                  'LOCAL_WEBHOOK_CLAUDE_TARGET': self.target()}
+        if mode is not None:
+            extra['LOCAL_WEBHOOK_CLAUDE_SEND_MODE'] = mode
         if unconfirmed:
             extra['LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED'] = '1'
         r = self.cli('subscribe', 'o/r', '--note', 'claude send', '--include', self.ANY_EVENT_JSON,
@@ -5531,6 +5533,31 @@ class TestClaudeSendEndToEnd(EndToEndCase):
         calls = fake.calls()
         self.assertTrue(calls, 'the signed delivery never reached the claude relay')
         self.assertIn('title here', calls[0]['stdin'])
+        argv = calls[0]['argv']
+        self.assertEqual(argv[argv.index('--permission-mode') + 1], 'dontAsk')
+
+    def test_configured_mode_reaches_the_relay(self):
+        fake = self.run_case(unconfirmed=True, mode='bypassPermissions')
+        deadline = time.time() + 15
+        while not fake.calls() and time.time() < deadline:
+            time.sleep(0.1)
+        calls = fake.calls()
+        self.assertTrue(calls, 'the signed delivery never reached the claude relay')
+        argv = calls[0]['argv']
+        self.assertEqual(argv[argv.index('--permission-mode') + 1], 'bypassPermissions')
+
+    def test_unknown_mode_is_refused_and_stays_spooled(self):
+        fake = self.run_case(unconfirmed=True, mode='yolo')
+        time.sleep(3)
+        self.assertEqual(fake.calls(), [], 'claude must not run with an unknown mode')
+        self.assertTrue(self.spooled(), 'the refused event must stay spooled for a retry')
+
+    def test_spool_off_unknown_mode_refuses_instead_of_acknowledging(self):
+        self.start_daemon(LOCAL_WEBHOOK_SPOOL='off', LOCAL_WEBHOOK_CLAUDE_DELIVERY='send',
+                          LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED='1', LOCAL_WEBHOOK_CLAUDE_SEND_MODE='yolo')
+        status, body = self.post(self.ISSUE, event='issues')
+        self.assertEqual(status, 503, body)
+        self.assertIn('LOCAL_WEBHOOK_CLAUDE_SEND_MODE', body)
 
     def test_spool_off_refuses_instead_of_acknowledging(self):
         self.start_daemon(LOCAL_WEBHOOK_SPOOL='off', LOCAL_WEBHOOK_CLAUDE_DELIVERY='send')
@@ -5549,6 +5576,16 @@ class TestClaudeSendEndToEnd(EndToEndCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
         self.assertEqual(p.returncode, 1, p.stderr.decode())
         self.assertIn('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED', p.stderr.decode())
+
+    def test_spool_off_peer_with_unknown_mode_refuses_to_start(self):
+        self.start_daemon(LOCAL_WEBHOOK_SPOOL='off')
+        env = self.base_env(LOCAL_WEBHOOK_SESSION='sendsess', LOCAL_WEBHOOK_PORT='0',
+                            LOCAL_WEBHOOK_SPOOL='off', LOCAL_WEBHOOK_CLAUDE_DELIVERY='send',
+                            LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED='1', LOCAL_WEBHOOK_CLAUDE_SEND_MODE='yolo')
+        p = subprocess.run([PYTHON, WEBHOOK_PY], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertEqual(p.returncode, 1, p.stderr.decode())
+        self.assertIn('LOCAL_WEBHOOK_CLAUDE_SEND_MODE', p.stderr.decode())
 
 
 class TestBodyCap(EndToEndCase):
