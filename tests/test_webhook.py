@@ -4086,16 +4086,74 @@ class TestClaudeSendDelivery(StateDirCase):
                  (('--permission-mode=acceptEdits',), 'acceptEdits'),
                  (('--dangerously-skip-permissions',), 'bypassPermissions'),
                  ((), 'default'),
+                 (('--permission-mode', 'manual'), 'default'),
                  (('--permission-mode', 'dontAsk'), 'dontAsk'))
         for i, (args, want) in enumerate(cases):
             fake = ClaudeFake(os.path.join(self.state, 'm%d' % i))
             target, cfg = claude_live_target(self, args)
             mod = self.load(LOCAL_WEBHOOK_CLAUDE_BIN=fake.path, LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED='1',
                             CLAUDE_CONFIG_DIR=cfg)
+            mod.CLAUDE_MANAGED_SETTINGS = os.path.join(self.state, 'no-managed.json')
             ok, detail = mod.claude_send('t', target=target)
             self.assertTrue(ok, detail)
             argv = fake.calls()[0]['argv']
             self.assertEqual(argv[argv.index('--permission-mode') + 1], want, args)
+
+    def test_effective_mode_follows_claude_settings_precedence(self):
+        mod = self.load()
+        root = os.path.join(self.state, 'eff')
+        user, proj = os.path.join(root, 'cfg'), os.path.join(root, 'proj')
+        managed = os.path.join(root, 'managed.json')
+        os.makedirs(os.path.join(proj, '.claude'))
+        os.makedirs(user)
+
+        def put(path, mode):
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump({'permissions': {'defaultMode': mode}}, f)
+
+        def eff(argv):
+            return mod.claude_effective_mode(argv, proj, config_dir=user, managed=managed)
+
+        self.assertEqual(eff([]), ('default', None))
+        self.assertEqual(eff(['--permission-mode', 'manual']), ('default', None))
+        put(os.path.join(user, 'settings.json'), 'bypassPermissions')
+        self.assertEqual(eff([]), ('bypassPermissions', None))      # no flag: settings decide
+        put(os.path.join(proj, '.claude', 'settings.json'), 'acceptEdits')
+        self.assertEqual(eff([]), ('acceptEdits', None))            # project beats user
+        put(os.path.join(proj, '.claude', 'settings.local.json'), 'plan')
+        self.assertEqual(eff([]), ('plan', None))                   # local beats project
+        self.assertEqual(eff(['--settings', '{"permissions":{"defaultMode":"dontAsk"}}']),
+                         ('dontAsk', None))                         # --settings beats project
+        self.assertEqual(eff(['--permission-mode', 'auto']), ('auto', None))  # a flag beats files
+        put(managed, 'default')
+        self.assertEqual(eff(['--permission-mode', 'auto']), ('default', None))  # managed wins
+        os.unlink(managed)
+        put(os.path.join(user, 'settings.json'), 'yolo')
+        os.unlink(os.path.join(proj, '.claude', 'settings.local.json'))
+        os.unlink(os.path.join(proj, '.claude', 'settings.json'))
+        mode, reason = eff([])
+        self.assertIsNone(mode)
+        self.assertIn('unrecognised', reason)
+        with open(os.path.join(user, 'settings.json'), 'w', encoding='utf-8') as f:
+            f.write('{not json')
+        mode, reason = eff([])
+        self.assertIsNone(mode)
+        self.assertIn('not valid JSON', reason)
+
+    def test_settings_selected_target_mode_reaches_the_relay(self):
+        # A target with no mode flag whose user settings select bypass: the
+        # relay must not send as "default" (CodeRabbit on #187).
+        fake = ClaudeFake(self.state)
+        target, cfg = claude_live_target(self, ())
+        with open(os.path.join(cfg, 'settings.json'), 'w', encoding='utf-8') as f:
+            json.dump({'permissions': {'defaultMode': 'bypassPermissions'}}, f)
+        mod = self.load(LOCAL_WEBHOOK_CLAUDE_BIN=fake.path, LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED='1',
+                        CLAUDE_CONFIG_DIR=cfg)
+        mod.CLAUDE_MANAGED_SETTINGS = os.path.join(self.state, 'no-managed.json')
+        ok, detail = mod.claude_send('t', target=target)
+        self.assertTrue(ok, detail)
+        argv = fake.calls()[0]['argv']
+        self.assertEqual(argv[argv.index('--permission-mode') + 1], 'bypassPermissions')
 
     def test_unknown_target_mode_is_refused_before_claude_runs(self):
         # Sending in a guessed mode risks a hold that reports success: refuse,

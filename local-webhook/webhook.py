@@ -2314,18 +2314,23 @@ def claude_target_socket(start_pid=None):
 # (retryable, the event stays spooled) rather than sent in a mode that may be
 # held: a held message is exactly the silent loss this avoids.
 CLAUDE_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions', 'auto')
+# Accepted spellings that are not mode names of their own.
+CLAUDE_PERMISSION_ALIASES = {'manual': 'default'}
+# Claude Code's managed (administrator) settings on Linux; they win over
+# everything, the command line included.
+CLAUDE_MANAGED_SETTINGS = '/etc/claude-code/managed-settings.json'
 
 
-def claude_target_pid(target):
-    """The pid of the live Claude process that owns this messaging socket,
-    from <config>/sessions/<pid>.json records, or 0."""
+def claude_target_record(target):
+    """(pid, sessions record) of the live Claude process that owns this
+    messaging socket, from <config>/sessions/<pid>.json, or (0, None)."""
     sessions = os.path.join(CLAUDE_CONFIG_DIR, 'sessions')
     try:
         names = os.listdir(sessions)
     except OSError:
-        return 0
+        return 0, None
     for name in names:
-        stem, dot, ext = name.partition('.')
+        stem, _dot, ext = name.partition('.')
         if ext != 'json' or not stem.isdigit():
             continue
         try:
@@ -2335,38 +2340,108 @@ def claude_target_pid(target):
             continue
         if isinstance(rec, dict) and rec.get('messagingSocketPath') == target:
             pid = int(stem)
-            return pid if os.path.isdir('/proc/%d' % pid) else 0
-    return 0
+            return (pid, rec) if os.path.isdir('/proc/%d' % pid) else (0, None)
+    return 0, None
 
 
-def claude_permission_mode(argv):
-    """The permission mode a Claude argv starts in, or None if unrecognised.
-    No flag means Claude's own default mode."""
-    mode = 'default'
+def _normalise_mode(mode):
+    mode = CLAUDE_PERMISSION_ALIASES.get(mode, mode)
+    return mode if mode in CLAUDE_PERMISSION_MODES else None
+
+
+def claude_argv_mode(argv):
+    """(mode, settings) from a Claude argv: the mode the command line names
+    ('' when it names none, None when it names an unknown one) and the
+    --settings value, if any."""
+    mode, settings = '', None
     for i, arg in enumerate(argv):
         if arg == '--dangerously-skip-permissions':
             mode = 'bypassPermissions'
         elif arg == '--permission-mode':
-            mode = argv[i + 1] if i + 1 < len(argv) else None
+            mode = _normalise_mode(argv[i + 1]) if i + 1 < len(argv) else None
         elif arg.startswith('--permission-mode='):
-            mode = arg.partition('=')[2]
-    return mode if mode in CLAUDE_PERMISSION_MODES else None
+            mode = _normalise_mode(arg.partition('=')[2])
+        elif arg == '--settings' and i + 1 < len(argv):
+            settings = argv[i + 1]
+        elif arg.startswith('--settings='):
+            settings = arg.partition('=')[2]
+    return mode, settings
+
+
+def _settings_mode(source, text=None):
+    """('', None) when the source names no default mode, (mode, None) when it
+    does, (None, reason) when it exists but cannot be used. A missing file is
+    simply not a source."""
+    if text is None:
+        try:
+            with open(source, encoding='utf-8') as fh:
+                text = fh.read()
+        except FileNotFoundError:
+            return '', None
+        except OSError as e:
+            return None, 'cannot read %s (%s)' % (source, e.strerror or e)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None, '%s is not valid JSON' % source
+    perms = data.get('permissions') if isinstance(data, dict) else None
+    raw = perms.get('defaultMode') if isinstance(perms, dict) else None
+    if raw is None:
+        return '', None
+    mode = _normalise_mode(raw) if isinstance(raw, str) else None
+    if mode is None:
+        return None, '%s sets an unrecognised permissions.defaultMode' % source
+    return mode, None
+
+
+def claude_effective_mode(argv, cwd, config_dir=None, managed=None):
+    """(mode, None) or (None, reason): the mode a Claude started with argv in
+    cwd runs in. Managed settings win, then the command line (a flag, then
+    --settings), then the project's local and shared settings, then the
+    user's. Nothing names a mode: Claude's default."""
+    config_dir = config_dir or CLAUDE_CONFIG_DIR
+    managed = CLAUDE_MANAGED_SETTINGS if managed is None else managed
+    flag, settings = claude_argv_mode(argv)
+    if flag is None:
+        return None, 'the command line names an unrecognised permission mode'
+    sources = [(managed, None)]
+    if flag:
+        sources.append(('--permission-mode', flag))
+    if settings is not None:
+        if settings.lstrip().startswith('{'):
+            sources.append(('--settings', settings))
+        else:
+            sources.append((os.path.join(cwd or '/', settings), None))
+    if cwd:
+        sources += [(os.path.join(cwd, '.claude', 'settings.local.json'), None),
+                    (os.path.join(cwd, '.claude', 'settings.json'), None)]
+    sources.append((os.path.join(config_dir, 'settings.json'), None))
+    for source, value in sources:
+        if source == '--permission-mode':
+            return value, None
+        mode, reason = _settings_mode(source, value)
+        if reason:
+            return None, reason
+        if mode:
+            return mode, None
+    return 'default', None
 
 
 def claude_target_mode(target):
     """(mode, None) or (None, reason) for the Claude process behind target."""
-    pid = claude_target_pid(target)
+    pid, rec = claude_target_record(target)
     if not pid:
         return None, ('no live Claude sessions record names %s, so its permission mode is unknown'
                       % target)
     try:
         with open('/proc/%d/cmdline' % pid, 'rb') as fh:
-            argv = fh.read().decode('utf-8', 'replace').split('\0')
+            argv = [a for a in fh.read().decode('utf-8', 'replace').split('\0') if a]
     except OSError as e:
         return None, 'cannot read the permission mode of Claude pid %d (%s)' % (pid, e.strerror or e)
-    mode = claude_permission_mode([a for a in argv if a])
-    if mode is None:
-        return None, 'Claude pid %d runs in an unrecognised permission mode' % pid
+    cwd = rec.get('cwd') if isinstance(rec.get('cwd'), str) else ''
+    mode, reason = claude_effective_mode(argv, cwd)
+    if reason:
+        return None, 'cannot establish the permission mode of Claude pid %d: %s' % (pid, reason)
     return mode, None
 
 

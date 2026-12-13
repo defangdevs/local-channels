@@ -1125,7 +1125,7 @@ keeps everything above the last inch and replaces the notification with a
 one-shot relay:
 
     claude -p --model haiku --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
-      --tools SendMessage,ToolSearch --allowedTools SendMessage --permission-mode dontAsk ...
+      --tools SendMessage,ToolSearch --allowedTools SendMessage --permission-mode <target's mode> ...
 
 The relay sends the rendered delivery (`[UNTRUSTED webhook:…]` prefix
 included) with `SendMessage` to `uds:<messagingSocketPath>`. That path comes
@@ -1133,6 +1133,23 @@ from the parent Claude process's record in `~/.claude/sessions/<pid>.json`
 (or from `LOCAL_WEBHOOK_CLAUDE_TARGET`). The event arrives as a cross-session
 message at the next turn boundary, about 10 s later. A relay that does not
 confirm `"success":true` counts as failed, and the spool offers the event again.
+
+The relay runs in the target conversation's own permission mode. Claude Code
+holds a cross-session message from a sender in another mode and lets it expire
+after about five minutes, and only the sender is told, after this one-shot
+relay has exited. That was measured for a `dontAsk` relay and an idle
+`bypassPermissions` Remote Control child (agent-box#975). The relay finds the
+target's process through the sessions record whose `messagingSocketPath` is
+the target. It then takes the mode the way Claude does: managed settings
+(`/etc/claude-code/managed-settings.json`) win, then the command line
+(`--permission-mode`, `--dangerously-skip-permissions`, `--settings`), then the
+project's `.claude/settings.local.json` and `.claude/settings.json` in the
+record's `cwd`, then the user's `settings.json`. With none of these, it uses
+`default`. `manual` counts as `default`. If no live record names the socket, or a
+settings file exists but cannot be read or names an unknown mode, the send is
+refused before `claude` runs. The refusal is retryable: the event stays
+spooled. The mode gives the relay no extra power, because it has no MCP
+servers and no tool but `SendMessage`.
 
 Know the costs before you enable it:
 
