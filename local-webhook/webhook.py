@@ -2404,21 +2404,31 @@ def claude_effective_mode(argv, cwd, config_dir=None, managed=None):
     flag, settings = claude_argv_mode(argv)
     if flag is None:
         return None, 'the command line names an unrecognised permission mode'
+    # A relative --settings path and the project files depend on the target's
+    # working directory. When that is unknown they cannot be skipped (a
+    # project file may select the mode), so reaching them refuses instead.
+    unknown_cwd = 'the target working directory is unknown, so its project settings cannot be read'
     sources = [(managed, None)]
     if flag:
         sources.append(('--permission-mode', flag))
     if settings is not None:
         if settings.lstrip().startswith('{'):
             sources.append(('--settings', settings))
-        else:
+        elif os.path.isabs(settings) or cwd:
             sources.append((os.path.join(cwd or '/', settings), None))
+        else:
+            sources.append((None, unknown_cwd))
     if cwd:
         sources += [(os.path.join(cwd, '.claude', 'settings.local.json'), None),
                     (os.path.join(cwd, '.claude', 'settings.json'), None)]
+    else:
+        sources.append((None, unknown_cwd))
     sources.append((os.path.join(config_dir, 'settings.json'), None))
     for source, value in sources:
         if source == '--permission-mode':
             return value, None
+        if source is None:
+            return None, value
         mode, reason = _settings_mode(source, value)
         if reason:
             return None, reason
@@ -2438,7 +2448,14 @@ def claude_target_mode(target):
             argv = [a for a in fh.read().decode('utf-8', 'replace').split('\0') if a]
     except OSError as e:
         return None, 'cannot read the permission mode of Claude pid %d (%s)' % (pid, e.strerror or e)
-    cwd = rec.get('cwd') if isinstance(rec.get('cwd'), str) else ''
+    # The record's cwd is what Claude reads project settings from; the
+    # process's own cwd is the fallback, and nothing at all means "unknown".
+    cwd = rec.get('cwd') if isinstance(rec.get('cwd'), str) and os.path.isabs(rec['cwd']) else ''
+    if not cwd:
+        try:
+            cwd = os.readlink('/proc/%d/cwd' % pid)
+        except OSError:
+            cwd = ''
     mode, reason = claude_effective_mode(argv, cwd)
     if reason:
         return None, 'cannot establish the permission mode of Claude pid %d: %s' % (pid, reason)

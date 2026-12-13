@@ -1144,9 +1144,11 @@ the target. It then takes the mode the way Claude does: managed settings
 (`/etc/claude-code/managed-settings.json`) win, then the command line
 (`--permission-mode`, `--dangerously-skip-permissions`, `--settings`), then the
 project's `.claude/settings.local.json` and `.claude/settings.json` in the
-record's `cwd`, then the user's `settings.json`. With none of these, it uses
+record's `cwd` (or the process's own working directory when the record has
+none), then the user's `settings.json`. With none of these, it uses
 `default`. `manual` counts as `default`. If no live record names the socket, or a
-settings file exists but cannot be read or names an unknown mode, the send is
+settings file exists but cannot be read or names an unknown mode, or the
+project settings would decide but the working directory is unknown, the send is
 refused before `claude` runs. The refusal is retryable: the event stays
 spooled. The mode gives the relay no extra power, because it has no MCP
 servers and no tool but `SendMessage`.

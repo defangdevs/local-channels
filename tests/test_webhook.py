@@ -3927,7 +3927,7 @@ class CodexFake:
         return out
 
 
-def claude_live_target(case, mode_args=('--permission-mode', 'bypassPermissions')):
+def claude_live_target(case, mode_args=('--permission-mode', 'bypassPermissions'), cwd=None):
     """A listening messaging socket owned by a live process whose argv carries
     mode_args, recorded in a private Claude config dir the way Claude Code
     records itself. Returns (socket path, config dir)."""
@@ -3937,7 +3937,7 @@ def claude_live_target(case, mode_args=('--permission-mode', 'bypassPermissions'
     srv = socket.socket(socket.AF_UNIX)
     srv.bind(path)
     case.addCleanup(srv.close)
-    owner = subprocess.Popen([PYTHON, '-c', 'import time; time.sleep(60)'] + list(mode_args))
+    owner = subprocess.Popen([PYTHON, '-c', 'import time; time.sleep(60)'] + list(mode_args), cwd=cwd)
     case.addCleanup(lambda: (owner.kill(), owner.wait()))
     cfg = os.path.join(d, 'cfg')
     os.makedirs(os.path.join(cfg, 'sessions'))
@@ -4139,6 +4139,48 @@ class TestClaudeSendDelivery(StateDirCase):
         mode, reason = eff([])
         self.assertIsNone(mode)
         self.assertIn('not valid JSON', reason)
+
+    def test_unknown_cwd_refuses_only_when_project_settings_would_decide(self):
+        mod = self.load()
+        root = os.path.join(self.state, 'nocwd')
+        user = os.path.join(root, 'cfg')
+        os.makedirs(user)
+        managed = os.path.join(root, 'managed.json')
+
+        def eff(argv):
+            return mod.claude_effective_mode(argv, '', config_dir=user, managed=managed)
+
+        # A flag or inline --settings decides before the project files: fine.
+        self.assertEqual(eff(['--permission-mode', 'bypassPermissions']), ('bypassPermissions', None))
+        self.assertEqual(eff(['--settings', '{"permissions":{"defaultMode":"plan"}}']), ('plan', None))
+        # Otherwise a project file might select the mode: refuse, never guess
+        # the user's mode or "default".
+        for argv in ([], ['--settings', 'rel.json']):
+            mode, reason = eff(argv)
+            self.assertIsNone(mode, argv)
+            self.assertIn('working directory is unknown', reason)
+
+    def test_missing_record_cwd_falls_back_to_the_process_cwd(self):
+        # The record has no cwd; the target process runs in a project whose
+        # settings select bypass. The relay must find it through /proc.
+        fake = ClaudeFake(self.state)
+        proj = os.path.join(self.state, 'proj')
+        os.makedirs(os.path.join(proj, '.claude'))
+        with open(os.path.join(proj, '.claude', 'settings.json'), 'w', encoding='utf-8') as f:
+            json.dump({'permissions': {'defaultMode': 'bypassPermissions'}}, f)
+        target, cfg = claude_live_target(self, (), cwd=proj)
+        sessions = os.path.join(cfg, 'sessions')
+        rec_name = os.listdir(sessions)[0]
+        with open(os.path.join(sessions, rec_name), encoding='utf-8') as f:
+            self.assertNotIn('cwd', json.load(f))
+        mod = self.load(LOCAL_WEBHOOK_CLAUDE_BIN=fake.path, LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED='1',
+                        CLAUDE_CONFIG_DIR=cfg)
+        mod.CLAUDE_MANAGED_SETTINGS = os.path.join(self.state, 'no-managed.json')
+        self.assertEqual(mod.claude_target_mode(target), ('bypassPermissions', None))
+        ok, detail = mod.claude_send('t', target=target)
+        self.assertTrue(ok, detail)
+        argv = fake.calls()[0]['argv']
+        self.assertEqual(argv[argv.index('--permission-mode') + 1], 'bypassPermissions')
 
     def test_settings_selected_target_mode_reaches_the_relay(self):
         # A target with no mode flag whose user settings select bypass: the
