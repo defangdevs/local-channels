@@ -3986,7 +3986,7 @@ class TestClaudeSendDelivery(StateDirCase):
 
     def test_bad_target_fails_without_running_claude(self):
         fake = ClaudeFake(self.state)
-        mod = self.load(LOCAL_WEBHOOK_CLAUDE_BIN=fake.path)
+        mod = self.load(LOCAL_WEBHOOK_CLAUDE_BIN=fake.path, LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED='1')
         for target in ('', 'relative.sock', '/tmp/x;rm', os.path.join(self.state, 'missing.sock'),
                        self.state):
             ok, detail = mod.claude_send('t', target=target)
@@ -5353,6 +5353,60 @@ class TestEndToEnd(EndToEndCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(b'codex', r.stdout.lower())
         self.assertFalse(os.path.exists(os.path.join(self.state, 'codex')))
+
+
+class TestClaudeSendEndToEnd(EndToEndCase):
+    """Issue 163, whole path: a signed delivery to a claude-send peer."""
+
+    def target(self):
+        d = tempfile.mkdtemp(prefix='cc-')
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, 's.sock')
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(path)
+        self.addCleanup(srv.close)
+        return path
+
+    def run_case(self, unconfirmed):
+        fake = ClaudeFake(self.state)
+        extra = {'LOCAL_WEBHOOK_CLAUDE_DELIVERY': 'send', 'LOCAL_WEBHOOK_CLAUDE_BIN': fake.path,
+                 'LOCAL_WEBHOOK_CLAUDE_TARGET': self.target()}
+        if unconfirmed:
+            extra['LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED'] = '1'
+        r = self.cli('subscribe', 'o/r', '--note', 'claude send', '--include', self.ANY_EVENT_JSON,
+                     session='sendsess', extra_env=extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.start_daemon()
+        self.start_peer('sendsess', **extra)
+        self.assertEqual(self.post(self.ISSUE, event='issues'), (200, 'ok'))
+        return fake
+
+    def spooled(self):
+        found = []
+        for root, _dirs, files in os.walk(os.path.join(self.state, 'spool')):
+            found += [os.path.join(root, f) for f in files if f.startswith('github~')]
+        return found
+
+    def test_refused_without_opt_in_stays_spooled(self):
+        fake = self.run_case(unconfirmed=False)
+        time.sleep(3)
+        self.assertEqual(fake.calls(), [], 'claude must not run without the opt-in')
+        self.assertTrue(self.spooled(), 'the refused event must stay spooled for a retry')
+
+    def test_opted_in_delivery_reaches_the_relay(self):
+        fake = self.run_case(unconfirmed=True)
+        deadline = time.time() + 15
+        while not fake.calls() and time.time() < deadline:
+            time.sleep(0.1)
+        calls = fake.calls()
+        self.assertTrue(calls, 'the signed delivery never reached the claude relay')
+        self.assertIn('title here', calls[0]['stdin'])
+
+    def test_spool_off_refuses_instead_of_acknowledging(self):
+        self.start_daemon(LOCAL_WEBHOOK_SPOOL='off', LOCAL_WEBHOOK_CLAUDE_DELIVERY='send')
+        status, body = self.post(self.ISSUE, event='issues')
+        self.assertEqual(status, 503, body)
+        self.assertIn('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED', body)
 
 
 class TestBodyCap(EndToEndCase):

@@ -6286,6 +6286,11 @@ def deliver(handler, body):
            'sender': sender, 'delivery': delivery, 'payload': payload}
     if src.get('retainPayload') is True and not SPOOL_ENABLED:
         return done(503, 'payload retention requires the durable spool')
+    if not SPOOL_ENABLED and CLAUDE_SEND and not CLAUDE_SEND_UNCONFIRMED_OK:
+        # Claude inbox delivery refuses without the opt-in, and with no spool
+        # nothing would keep the refused event for a retry: do not 200 it.
+        return done(503, 'Claude inbox delivery without the durable spool requires '
+                         'LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1 (issue #163)')
     if not SPOOL_ENABLED:
         accepted_ms = now_ms()
         accepted_order = time.monotonic_ns()
