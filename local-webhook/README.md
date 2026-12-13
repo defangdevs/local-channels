@@ -1125,7 +1125,7 @@ keeps everything above the last inch and replaces the notification with a
 one-shot relay:
 
     claude -p --model haiku --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
-      --tools SendMessage,ToolSearch --allowedTools SendMessage --permission-mode dontAsk ...
+      --tools SendMessage,ToolSearch --allowedTools SendMessage --permission-mode "${LOCAL_WEBHOOK_CLAUDE_SEND_MODE:-dontAsk}" ...
 
 The relay sends the rendered delivery (`[UNTRUSTED webhook:…]` prefix
 included) with `SendMessage` to `uds:<messagingSocketPath>`. That path comes
@@ -1133,6 +1133,14 @@ from the parent Claude process's record in `~/.claude/sessions/<pid>.json`
 (or from `LOCAL_WEBHOOK_CLAUDE_TARGET`). The event arrives as a cross-session
 message at the next turn boundary, about 10 s later. A relay that does not
 confirm `"success":true` counts as failed, and the spool offers the event again.
+
+Set `LOCAL_WEBHOOK_CLAUDE_SEND_MODE` to the permission mode of the target
+conversation (for example `bypassPermissions` for a daemon started with
+`--permission-mode bypassPermissions`). A recipient in another mode can hold
+the message instead of submitting it, and the relay cannot see that (issue
+#163). The relay does not read the target's mode itself: whoever starts the
+target knows it. Unset means `dontAsk`. An unknown value makes every relay
+fail, so the events stay in the spool.
 
 Know the costs before you enable it:
 
