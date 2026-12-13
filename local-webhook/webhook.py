@@ -122,14 +122,16 @@ STATE_DIR = os.environ.get('LOCAL_WEBHOOK_STATE_DIR') or os.path.join(
 # Used ONLY to resolve "@self" in a subscription's ignoreSenders — it is no
 # longer the filter-file key (see SESSION below), so two sessions acting as the
 # same login still get independent subscriptions.
-SELF = re.sub(r'[^A-Za-z0-9._-]', '', (os.environ.get('LOCAL_WEBHOOK_SELF') or '').strip())
+def clean_login(v):
+    """Reduce an identity to a path-safe login (SELF is also a filter-file name
+    fallback). GitHub logins are only [A-Za-z0-9-]; '.' and '_' are kept for
+    non-GitHub identities and bot names. One definition, so a rewritten
+    self.env resolves exactly like the same value passed at start."""
+    return re.sub(r'[^A-Za-z0-9._-]', '', (v or '').strip())
 
-# The same character class SELF is sanitized with at import (it is also a
-# filter-file name fallback, so it must be path-safe). GitHub logins are only
-# [A-Za-z0-9-]; '.' and '_' are kept for non-GitHub identities and bot names.
-# Keep the two in step, or a rewritten self.env could resolve differently from
-# the same value passed at start.
-_SELF_CLEAN = re.compile(r'[^A-Za-z0-9._-]')
+
+SELF = clean_login(os.environ.get('LOCAL_WEBHOOK_SELF'))
+
 SELF_ENV_FILE = os.path.join(STATE_DIR, 'self.env')
 
 
@@ -161,7 +163,7 @@ def current_self():
             for line in f:
                 k, _, v = line.strip().partition('=')
                 if k == 'LOCAL_WEBHOOK_SELF':
-                    found = _SELF_CLEAN.sub('', v.strip().strip('\'"'))
+                    found = clean_login(v.strip().strip('\'"'))
     except OSError:
         pass
     _self_cache[0] = st
