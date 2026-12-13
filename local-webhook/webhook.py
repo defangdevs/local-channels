@@ -674,7 +674,8 @@ FILTER_COMMENT = (
     "and on 'warm' deliveries <10min after the previous one, or on EVERY delivery when renewOnEvent:true; "
     "entries without timestamps don't expire until a write stamps them). Optional include/exclude are payload "
     "predicates ({any/all: [...]} over {path, in/notIn} whole-value leaves and {path, "
-    "contains/notContains} case-insensitive substring leaves, and path may address \"event\"): exclude refuses "
+    "contains/notContains} case-insensitive substring leaves, and path may address \"event\"; '@self' in an in/notIn list is the "
+    "session login (case-insensitive), in contains/notContains it is the mention @login, and with no login known it matches nothing): exclude refuses "
     "matching events, include accepts ONLY matching ones, and together they are the whole relevance policy "
     "(0.23.0). PR merge-follow (0.37.0) extends scope only, never that policy. (Old names when/drop are read as aliases; a "
     "new write always uses include/exclude.) A brand-new session subscription with no exclude given is seeded "
@@ -1380,6 +1381,11 @@ def scalar_eq(a, b):
 SELF_TOKEN = '@self'
 
 
+class _Login(str):
+    """A login that came from the "@self" placeholder, so only it (never a
+    literal that happens to equal the login) is compared case-insensitively."""
+
+
 def _self_values(op, vals, self_login):
     """Resolve the "@self" placeholder in a leaf's value list.
 
@@ -1406,11 +1412,11 @@ def _self_values(op, vals, self_login):
     rest = [x for x in vals if x != SELF_TOKEN]
     if self_login:
         rest.append(('@' + self_login) if op in ('contains', 'notContains')
-                    else self_login)
+                    else _Login(self_login))
     return rest, False
 
 
-def match_predicate(pred, payload, self_login=''):
+def match_predicate(pred, payload, self_login='', unknown=True):
     """True iff the predicate matches the payload.
 
     A malformed node matches NOTHING, loudly: for `include` that mutes, for
@@ -1418,12 +1424,18 @@ def match_predicate(pred, payload, self_login=''):
     misconfiguration distinguishable from a watch that quietly stopped working
     (agent-box#170). The tools reject malformed predicates at subscribe time
     (predicate_error), so this only triggers on a hand-edited filter file.
+
+    `unknown` is what a leaf naming "@self" answers when self_login is None (a
+    probe that cannot know the login). It must be the answer that keeps the
+    spool a SUPERSET: True for an `include` (accept more), False for an
+    `exclude` (refuse less). There is no negation between leaves, so the
+    bound holds through any/all.
     """
     if isinstance(pred, dict):
         if 'any' in pred and isinstance(pred['any'], list):
-            return any(match_predicate(x, payload, self_login) for x in pred['any'])
+            return any(match_predicate(x, payload, self_login, unknown) for x in pred['any'])
         if 'all' in pred and isinstance(pred['all'], list):
-            return all(match_predicate(x, payload, self_login) for x in pred['all'])
+            return all(match_predicate(x, payload, self_login, unknown) for x in pred['all'])
         ops = [k for k in LEAF_OPS if k in pred]
         if isinstance(pred.get('path'), str) and pred['path'] and len(ops) == 1 \
                 and isinstance(pred[ops[0]], list):
@@ -1431,13 +1443,13 @@ def match_predicate(pred, payload, self_login=''):
             v = get_path(payload, pred['path'])
             vals, permissive = _self_values(op, pred[op], self_login)
             if permissive:
-                return True
+                return unknown
             if op in ('contains', 'notContains'):
                 hit = substr_hit(v, vals)
             else:
                 hit = any(scalar_eq(v, x)
-                          or (isinstance(v, str) and isinstance(x, str) and x == self_login
-                              and self_login and v.lower() == x.lower())
+                          or (isinstance(x, _Login) and isinstance(v, str)
+                              and v.lower() == x.lower())
                           for x in vals)
             return not hit if op in ('notIn', 'notContains') else hit
     print('local-webhook: malformed predicate node %.200r — matching nothing' % (pred,),
@@ -1525,7 +1537,7 @@ def entry_forwards(e, sender, event, payload=None, self_login=_SELF_DEFAULT,
         # case-insensitive; `sender` here is already the exact string GitHub
         # sent, unmodified) without a case-sensitive 'sender.login' trap.
         ctx.setdefault('_senderLower', sender.lower() if sender else None)
-        if e['exclude'] is not None and match_predicate(e['exclude'], ctx, me):
+        if e['exclude'] is not None and match_predicate(e['exclude'], ctx, me, False):
             return False
         include = merge_include(e['include'], learned_numbers(
             e, source, key, event, payload, now_ms() if at is None else at))
@@ -5154,6 +5166,8 @@ INSTRUCTIONS = (
     'Subscriptions filter on payload CONTENT with include/exclude predicates (see '
     'webhook_subscribe; old names when/drop still work) — e.g. deliver only issues/PRs being opened, '
     'exclude close/merge echoes without muting their sender, or claim the one PR you are working on. '
+    '"@self" works inside predicate values too: in an in/notIn list it is the session login '
+    '(case-insensitive), in contains/notContains the mention "@login"; with no login known it matches nothing. '
     'Explicit positive pull_request.number include leaves automatically follow authenticated merged PRs '
     'to their exact merge SHA for one hour from merged_at; surrounding CI policy, excludes and sender '
     'muting still apply. Issue-only and linked-object claims infer no PR, and no default branch is claimed. '
@@ -5430,7 +5444,9 @@ TOOLS = [
                         '(the GitHub event name). A leaf may instead carry '
                         '"contains"/"notContains": [substrings], which test a STRING value case-insensitively — '
                         'use them for free text no whole-value list can enumerate, e.g. '
-                        '{"path": "comment.body", "contains": ["@mybot"]}. A leaf carries exactly one of the '
+                        '{"path": "comment.body", "contains": ["@mybot"]}. "@self" in an in/notIn list is the '
+                        'session login (case-insensitive); in contains/notContains it is the mention "@login"; '
+                        'with no login known it matches nothing. A leaf carries exactly one of the '
                         'four. Example — opened issues/PRs plus failing CI: '
                         '{"any": [{"path": "action", "in": ["opened", "reopened"]}, '
                         '{"path": "workflow_run.conclusion", "in": ["failure", "timed_out"]}]}. These rules '
@@ -6760,6 +6776,9 @@ source or for everything: name a key or a prefix.
                        [substrings] to test a STRING value case-insensitively,
                        for free text no list of whole values can enumerate
                        ({"path": "comment.body", "contains": ["@mybot"]}).
+                       "@self" in an in/notIn list is the session login
+                       (case-insensitive); in contains/notContains it is the
+                       mention "@login"; with no login known it matches nothing.
                        Exactly one of the four per leaf.
                        These rules are the WHOLE policy — nothing built in
                        adds to them (put sender rules IN the predicate, e.g.

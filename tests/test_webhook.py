@@ -488,6 +488,21 @@ class TestPredicates(StateDirCase):
         self.assertTrue(mp({'path': 'sender.login', 'notIn': ['@self']}, self.P, None))
         self.assertFalse(mp({'path': 'sender.login', 'in': ['x']}, self.P, None))
 
+    def test_self_placeholder_unknown_probe_exclude_side_is_a_lower_bound(self):
+        # For an `exclude` an unknown leaf must NOT refuse: refusing less keeps
+        # the spool a superset.
+        mp = self.mod.match_predicate
+        ex = {'path': 'sender.login', 'in': ['@self']}
+        self.assertFalse(mp(ex, self.P, None, False))
+        self.assertTrue(mp(ex, self.P, None, True))
+
+    def test_literal_value_equal_to_the_login_stays_case_sensitive(self):
+        # Only a value that CAME from "@self" is compared case-insensitively.
+        mp = self.mod.match_predicate
+        P = dict(self.P, workflow_run={'conclusion': 'Success'})
+        self.assertTrue(mp({'path': 'workflow_run.conclusion', 'notIn': ['success']}, P, 'success'))
+        self.assertTrue(mp({'path': 'workflow_run.conclusion', 'in': ['@self']}, P, 'success'))
+
     def test_malformed_nodes_match_nothing(self):
         for bad in ('nope', {'path': 'action'}, {'path': 'action', 'in': 'opened'},
                     {'path': 'action', 'in': ['a'], 'notIn': ['b']}, {'any': 'x'}, {}, None,
@@ -5480,6 +5495,21 @@ class TestSpoolEndToEnd(EndToEndCase):
         self.assertEqual(self.status('downsess')['sessions']['downsess'],
                          {'pending': 0, 'leased': 0, 'oldestAgeS': None})
         self.assertTrue(self.no_line(peer, 1), 'delivered twice')
+
+    def test_self_in_exclude_does_not_drop_an_offline_sessions_event(self):
+        """"@self" in an exclude: a signed delivery from another sender, with
+        the session offline (the spool probe cannot know the login), must be
+        queued, then reach the peer that does know its login."""
+        ex = json.dumps({'path': 'sender.login', 'in': ['@self']})
+        r = self.cli('subscribe', 'o/r', '--exclude', ex, session='selfsess')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.start_daemon()
+        self.assertEqual(self.post(self.ISSUE, delivery='gh-self-1'), (200, 'ok'))
+        self.assertEqual(self.status('selfsess')['sessions']['selfsess']['pending'], 1)
+        peer = self.start_peer('selfsess', handshake=False, LOCAL_WEBHOOK_SELF='boxlogin')
+        self.handshake(peer)
+        msg = self.read_peer_line(peer)
+        self.assertEqual(msg['params']['meta']['delivery'], 'gh-self-1')
 
     def test_backlog_waits_for_the_settle_time_after_the_handshake(self):
         """0.39.1: Claude Code registers its channel handler only after it
