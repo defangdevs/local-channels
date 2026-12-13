@@ -529,6 +529,32 @@ class TestPredicates(StateDirCase):
             self.assertIsNotNone(ok(bad), 'accepted malformed predicate %r' % (bad,))
 
 
+class TestCurrentSelf(StateDirCase):
+    """#185: "@self" follows a rewritten self.env without a restart."""
+
+    def write_self(self, login):
+        path = os.path.join(self.state, 'self.env')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('LOCAL_WEBHOOK_SELF=%s\n' % login)
+        return path
+
+    def test_file_change_after_start_wins(self):
+        path = self.write_self('old-bot')
+        mod = self.load(LOCAL_WEBHOOK_SELF='old-bot')
+        self.assertEqual(mod.current_self(), 'old-bot')
+        self.write_self('new-bot')
+        os.utime(path, ns=(1, 2 * 10**18))
+        self.assertEqual(mod.current_self(), 'new-bot')
+        e = {'topic': 'github:o/r', 'ignoreSenders': ['@self'], 'include': None,
+             'exclude': None}
+        self.assertFalse(mod.entry_forwards(e, 'new-bot', 'issue_comment', {}))
+        self.assertTrue(mod.entry_forwards(e, 'old-bot', 'issue_comment', {}))
+
+    def test_explicit_override_kept_while_file_unchanged(self):
+        mod = self.load(LOCAL_WEBHOOK_SELF='hand-picked')
+        self.assertEqual(mod.current_self(), 'hand-picked')
+
+
 class TestRouteEvent(StateDirCase):
     def entry(self, topic, **kw):
         e = {'topic': topic}

@@ -48,7 +48,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-VERSION = '0.42.7'
+VERSION = '0.42.8'
 # One-shot CLI mode (any argv beyond the script path). The MCP tools only exist
 # inside a Claude Code session that loaded the plugin; a codex session, a plain
 # shell, or a script has no way to reach them. Same code, same filter files, so
@@ -123,6 +123,46 @@ STATE_DIR = os.environ.get('LOCAL_WEBHOOK_STATE_DIR') or os.path.join(
 # longer the filter-file key (see SESSION below), so two sessions acting as the
 # same login still get independent subscriptions.
 SELF = re.sub(r'[^A-Za-z0-9._-]', '', (os.environ.get('LOCAL_WEBHOOK_SELF') or '').strip())
+
+_SELF_CLEAN = re.compile(r'[^A-Za-z0-9._-]')
+SELF_ENV_FILE = os.path.join(STATE_DIR, 'self.env')
+
+
+def _self_env_stat():
+    try:
+        st = os.stat(SELF_ENV_FILE)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_SELF_STAT0 = _self_env_stat()
+_self_cache = [_SELF_STAT0, None]
+
+
+def current_self():
+    """Who "@self" means NOW. SELF is what the process started with; when
+    agent-box-webhook-self later rewrites STATE_DIR/self.env (a swapped token),
+    the new login wins without a restart (#185). An unchanged file (or none)
+    keeps SELF, so an explicit LOCAL_WEBHOOK_SELF still overrides it."""
+    st = _self_env_stat()
+    if st == _SELF_STAT0:
+        return SELF
+    if st == _self_cache[0] and _self_cache[1] is not None:
+        return _self_cache[1]
+    found = None
+    try:
+        with open(SELF_ENV_FILE, encoding='utf-8') as f:
+            for line in f:
+                k, _, v = line.strip().partition('=')
+                if k == 'LOCAL_WEBHOOK_SELF':
+                    found = _SELF_CLEAN.sub('', v.strip().strip('\'"'))
+    except OSError:
+        pass
+    _self_cache[0] = st
+    _self_cache[1] = SELF if found is None else found
+    return _self_cache[1]
+
 
 # Per-session subscription scope. Each session subscribes/unsubscribes on its
 # own, so its filter file must be its own: agent-box sets a unique
@@ -1523,7 +1563,7 @@ _SELF_DEFAULT = object()
 
 def entry_forwards(e, sender, event, payload=None, self_login=_SELF_DEFAULT,
                    source='', key='', at=None):
-    me = SELF if self_login is _SELF_DEFAULT else self_login
+    me = current_self() if self_login is _SELF_DEFAULT else self_login
     if e['include'] is not None or e['exclude'] is not None:
         # Most GitHub payloads carry no field of their own named "event" (the
         # X-GitHub-Event header is passed to us separately), so a predicate
@@ -5267,12 +5307,13 @@ def default_session_exclude(topic):
     # ignoreSenders is a pure mute, so express only direct self-echoes here
     # and leave self-triggered CI outcomes deliverable.
     clauses = list(DEFAULT_SESSION_EXCLUDE['any'])
-    if SELF and source_format(topic_source(topic)) == 'github':
+    me = current_self()
+    if me and source_format(topic_source(topic)) == 'github':
         clauses.append({'all': [
             # '_senderLower' (not 'sender.login'): a case-sensitive match here
             # would let a self-echo back through whenever GitHub's delivered
             # login and the configured SELF differ only in case.
-            {'path': '_senderLower', 'in': [SELF.lower()]},
+            {'path': '_senderLower', 'in': [me.lower()]},
             {'path': 'event', 'in': DEFAULT_DIRECT_GITHUB_ECHO_EVENTS},
         ]})
     return {'any': clauses}
@@ -5740,8 +5781,8 @@ def call_tool(params):
             # reply but not rewritten, so `ls` works on a read-only state dir.
             f, expired = pruned(FILTER_FILE, persist=False)
             body = {'enabled': f['enabled'], 'ttlHours': f['ttlHours']}
-            if SELF:
-                body['self'] = SELF
+            if current_self():
+                body['self'] = current_self()
             body['filterFile'] = FILTER_FILE
             body['topics'] = [render(e, f['ttlHours']) for e in f['topics']]
             # #141: a lapsed subscription is not the same as never subscribing.
@@ -7038,7 +7079,7 @@ def run_cli(argv):
             'version': VERSION,
             'stateDir': STATE_DIR,
             'session': SESSION or None,
-            'self': SELF or None,
+            'self': current_self() or None,
             'filterFile': FILTER_FILE,
             # Which last inch this session's deliveries take. A claude session
             # is its own peer (the MCP stdio process), so it has no record
