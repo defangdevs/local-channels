@@ -124,6 +124,11 @@ STATE_DIR = os.environ.get('LOCAL_WEBHOOK_STATE_DIR') or os.path.join(
 # same login still get independent subscriptions.
 SELF = re.sub(r'[^A-Za-z0-9._-]', '', (os.environ.get('LOCAL_WEBHOOK_SELF') or '').strip())
 
+# The same character class SELF is sanitized with at import (it is also a
+# filter-file name fallback, so it must be path-safe). GitHub logins are only
+# [A-Za-z0-9-]; '.' and '_' are kept for non-GitHub identities and bot names.
+# Keep the two in step, or a rewritten self.env could resolve differently from
+# the same value passed at start.
 _SELF_CLEAN = re.compile(r'[^A-Za-z0-9._-]')
 SELF_ENV_FILE = os.path.join(STATE_DIR, 'self.env')
 
