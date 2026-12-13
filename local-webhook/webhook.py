@@ -2232,7 +2232,9 @@ CLAUDE_SEND = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_DELIVERY') or '').strip().lo
 # nothing here can tell "accepted" from "held". Reporting that as delivered
 # acknowledges events the conversation never saw. Without this explicit
 # acknowledgement the relay therefore refuses to send, and the event stays
-# spooled instead of being counted as handled.
+# spooled instead of being counted as handled. Running the relay in the
+# target's own permission mode (claude_target_mode below) removes the measured
+# cause of a hold, but a success is still only "enqueued", so the opt-in stays.
 CLAUDE_SEND_UNCONFIRMED_OK = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED') or '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 CLAUDE_BIN = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_BIN') or '').strip() or 'claude'
@@ -2299,6 +2301,75 @@ def claude_target_socket(start_pid=None):
     return ''
 
 
+# Claude Code holds a cross-session message whose sender runs in another
+# permission mode than the recipient, and lets it expire about five minutes
+# later; only the sender hears of it, after this one-shot relay has exited.
+# Measured on claude-code 2.1.336 (agent-box#975): the relay in dontAsk mode
+# toward an idle Remote Control child in bypassPermissions was held and never
+# reached the transcript, while the same message with the relay in
+# bypassPermissions arrived in about 5 s. So the relay runs in the TARGET's
+# mode, read from the target process's own argv. That widens nothing: the
+# relay has no MCP servers and no tool but SendMessage (and ToolSearch to load
+# it), whatever its mode. A target whose mode cannot be read is refused
+# (retryable, the event stays spooled) rather than sent in a mode that may be
+# held: a held message is exactly the silent loss this avoids.
+CLAUDE_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions', 'auto')
+
+
+def claude_target_pid(target):
+    """The pid of the live Claude process that owns this messaging socket,
+    from <config>/sessions/<pid>.json records, or 0."""
+    sessions = os.path.join(CLAUDE_CONFIG_DIR, 'sessions')
+    try:
+        names = os.listdir(sessions)
+    except OSError:
+        return 0
+    for name in names:
+        stem, dot, ext = name.partition('.')
+        if ext != 'json' or not stem.isdigit():
+            continue
+        try:
+            with open(os.path.join(sessions, name), encoding='utf-8') as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get('messagingSocketPath') == target:
+            pid = int(stem)
+            return pid if os.path.isdir('/proc/%d' % pid) else 0
+    return 0
+
+
+def claude_permission_mode(argv):
+    """The permission mode a Claude argv starts in, or None if unrecognised.
+    No flag means Claude's own default mode."""
+    mode = 'default'
+    for i, arg in enumerate(argv):
+        if arg == '--dangerously-skip-permissions':
+            mode = 'bypassPermissions'
+        elif arg == '--permission-mode':
+            mode = argv[i + 1] if i + 1 < len(argv) else None
+        elif arg.startswith('--permission-mode='):
+            mode = arg.partition('=')[2]
+    return mode if mode in CLAUDE_PERMISSION_MODES else None
+
+
+def claude_target_mode(target):
+    """(mode, None) or (None, reason) for the Claude process behind target."""
+    pid = claude_target_pid(target)
+    if not pid:
+        return None, ('no live Claude sessions record names %s, so its permission mode is unknown'
+                      % target)
+    try:
+        with open('/proc/%d/cmdline' % pid, 'rb') as fh:
+            argv = fh.read().decode('utf-8', 'replace').split('\0')
+    except OSError as e:
+        return None, 'cannot read the permission mode of Claude pid %d (%s)' % (pid, e.strerror or e)
+    mode = claude_permission_mode([a for a in argv if a])
+    if mode is None:
+        return None, 'Claude pid %d runs in an unrecognised permission mode' % pid
+    return mode, None
+
+
 def claude_send_prompt(target, text):
     return (
         'You relay exactly one message and do nothing else.\n'
@@ -2360,6 +2431,9 @@ def claude_send(text, target=None):
     reason = claude_socket_invalid_reason(target)
     if reason:
         return False, reason
+    mode, reason = claude_target_mode(target)
+    if reason:
+        return False, reason
     msg = text if len(text) <= CLAUDE_MSG_MAX else text[:CLAUDE_MSG_MAX - 3] + '...'
     # The text must not be able to close its own BEGIN/END block.
     msg = msg.replace(CLAUDE_SEND_END, '-----END-----')
@@ -2369,7 +2443,7 @@ def claude_send(text, target=None):
             '--model', CLAUDE_SEND_MODEL,
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
             '--tools', 'SendMessage,ToolSearch', '--allowedTools', 'SendMessage',
-            '--permission-mode', 'dontAsk', '--no-session-persistence', '--disable-slash-commands']
+            '--permission-mode', mode, '--no-session-persistence', '--disable-slash-commands']
     try:
         p = subprocess.run(argv, input=claude_send_prompt(target, msg).encode('utf-8'),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
