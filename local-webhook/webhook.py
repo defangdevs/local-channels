@@ -2232,11 +2232,16 @@ CLAUDE_SEND = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_DELIVERY') or '').strip().lo
 # nothing here can tell "accepted" from "held". Reporting that as delivered
 # acknowledges events the conversation never saw. Without this explicit
 # acknowledgement the relay therefore refuses to send, and the event stays
-# spooled instead of being counted as handled. Running the relay in the
-# target's own permission mode (claude_target_mode below) removes the measured
-# cause of a hold, but a success is still only "enqueued", so the opt-in stays.
+# spooled instead of being counted as handled.
 CLAUDE_SEND_UNCONFIRMED_OK = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED') or '').strip().lower() in (
     '1', 'true', 'yes', 'on')
+# The relay's own permission mode. A recipient in ANOTHER mode can hold the
+# message instead of submitting it (issue #163), so whoever starts the target
+# sets this to the mode it gave that target (agent-box: the daemon's
+# --permission-mode). This is an explicit setting on purpose: the relay does
+# not try to work out the target's mode from its argv or settings files.
+CLAUDE_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions', 'auto')
+CLAUDE_SEND_MODE = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_MODE') or '').strip() or 'dontAsk'
 CLAUDE_BIN = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_BIN') or '').strip() or 'claude'
 CLAUDE_SEND_MODEL = (os.environ.get('LOCAL_WEBHOOK_CLAUDE_SEND_MODEL') or '').strip() or 'haiku'
 CLAUDE_SEND_TIMEOUT_S = max(10, _int_env('LOCAL_WEBHOOK_CLAUDE_SEND_TIMEOUT', default=120))
@@ -2301,167 +2306,6 @@ def claude_target_socket(start_pid=None):
     return ''
 
 
-# Claude Code holds a cross-session message whose sender runs in another
-# permission mode than the recipient, and lets it expire about five minutes
-# later; only the sender hears of it, after this one-shot relay has exited.
-# Measured on claude-code 2.1.336 (agent-box#975): the relay in dontAsk mode
-# toward an idle Remote Control child in bypassPermissions was held and never
-# reached the transcript, while the same message with the relay in
-# bypassPermissions arrived in about 5 s. So the relay runs in the TARGET's
-# mode, read from the target process's own argv. That widens nothing: the
-# relay has no MCP servers and no tool but SendMessage (and ToolSearch to load
-# it), whatever its mode. A target whose mode cannot be read is refused
-# (retryable, the event stays spooled) rather than sent in a mode that may be
-# held: a held message is exactly the silent loss this avoids.
-CLAUDE_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions', 'auto')
-# Accepted spellings that are not mode names of their own.
-CLAUDE_PERMISSION_ALIASES = {'manual': 'default'}
-# Claude Code's managed (administrator) settings on Linux; they win over
-# everything, the command line included.
-CLAUDE_MANAGED_SETTINGS = '/etc/claude-code/managed-settings.json'
-
-
-def claude_target_record(target):
-    """(pid, sessions record) of the live Claude process that owns this
-    messaging socket, from <config>/sessions/<pid>.json, or (0, None)."""
-    sessions = os.path.join(CLAUDE_CONFIG_DIR, 'sessions')
-    try:
-        names = os.listdir(sessions)
-    except OSError:
-        return 0, None
-    for name in names:
-        stem, _dot, ext = name.partition('.')
-        if ext != 'json' or not stem.isdigit():
-            continue
-        try:
-            with open(os.path.join(sessions, name), encoding='utf-8') as fh:
-                rec = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if isinstance(rec, dict) and rec.get('messagingSocketPath') == target:
-            pid = int(stem)
-            return (pid, rec) if os.path.isdir('/proc/%d' % pid) else (0, None)
-    return 0, None
-
-
-def _normalise_mode(mode):
-    mode = CLAUDE_PERMISSION_ALIASES.get(mode, mode)
-    return mode if mode in CLAUDE_PERMISSION_MODES else None
-
-
-def claude_argv_mode(argv):
-    """(mode, settings) from a Claude argv: the mode the command line names
-    ('' when it names none, None when it names an unknown one) and the
-    --settings value, if any."""
-    mode, settings = '', None
-    for i, arg in enumerate(argv):
-        if arg == '--dangerously-skip-permissions':
-            mode = 'bypassPermissions'
-        elif arg == '--permission-mode':
-            mode = _normalise_mode(argv[i + 1]) if i + 1 < len(argv) else None
-        elif arg.startswith('--permission-mode='):
-            mode = _normalise_mode(arg.partition('=')[2])
-        elif arg == '--settings' and i + 1 < len(argv):
-            settings = argv[i + 1]
-        elif arg.startswith('--settings='):
-            settings = arg.partition('=')[2]
-    return mode, settings
-
-
-def _settings_mode(source, text=None):
-    """('', None) when the source names no default mode, (mode, None) when it
-    does, (None, reason) when it exists but cannot be used. A missing file is
-    simply not a source."""
-    if text is None:
-        try:
-            with open(source, encoding='utf-8') as fh:
-                text = fh.read()
-        except FileNotFoundError:
-            return '', None
-        except OSError as e:
-            return None, 'cannot read %s (%s)' % (source, e.strerror or e)
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return None, '%s is not valid JSON' % source
-    perms = data.get('permissions') if isinstance(data, dict) else None
-    raw = perms.get('defaultMode') if isinstance(perms, dict) else None
-    if raw is None:
-        return '', None
-    mode = _normalise_mode(raw) if isinstance(raw, str) else None
-    if mode is None:
-        return None, '%s sets an unrecognised permissions.defaultMode' % source
-    return mode, None
-
-
-def claude_effective_mode(argv, cwd, config_dir=None, managed=None):
-    """(mode, None) or (None, reason): the mode a Claude started with argv in
-    cwd runs in. Managed settings win, then the command line (a flag, then
-    --settings), then the project's local and shared settings, then the
-    user's. Nothing names a mode: Claude's default."""
-    config_dir = config_dir or CLAUDE_CONFIG_DIR
-    managed = CLAUDE_MANAGED_SETTINGS if managed is None else managed
-    flag, settings = claude_argv_mode(argv)
-    if flag is None:
-        return None, 'the command line names an unrecognised permission mode'
-    # A relative --settings path and the project files depend on the target's
-    # working directory. When that is unknown they cannot be skipped (a
-    # project file may select the mode), so reaching them refuses instead.
-    unknown_cwd = 'the target working directory is unknown, so its project settings cannot be read'
-    sources = [(managed, None)]
-    if flag:
-        sources.append(('--permission-mode', flag))
-    if settings is not None:
-        if settings.lstrip().startswith('{'):
-            sources.append(('--settings', settings))
-        elif os.path.isabs(settings) or cwd:
-            sources.append((os.path.join(cwd or '/', settings), None))
-        else:
-            sources.append((None, unknown_cwd))
-    if cwd:
-        sources += [(os.path.join(cwd, '.claude', 'settings.local.json'), None),
-                    (os.path.join(cwd, '.claude', 'settings.json'), None)]
-    else:
-        sources.append((None, unknown_cwd))
-    sources.append((os.path.join(config_dir, 'settings.json'), None))
-    for source, value in sources:
-        if source == '--permission-mode':
-            return value, None
-        if source is None:
-            return None, value
-        mode, reason = _settings_mode(source, value)
-        if reason:
-            return None, reason
-        if mode:
-            return mode, None
-    return 'default', None
-
-
-def claude_target_mode(target):
-    """(mode, None) or (None, reason) for the Claude process behind target."""
-    pid, rec = claude_target_record(target)
-    if not pid:
-        return None, ('no live Claude sessions record names %s, so its permission mode is unknown'
-                      % target)
-    try:
-        with open('/proc/%d/cmdline' % pid, 'rb') as fh:
-            argv = [a for a in fh.read().decode('utf-8', 'replace').split('\0') if a]
-    except OSError as e:
-        return None, 'cannot read the permission mode of Claude pid %d (%s)' % (pid, e.strerror or e)
-    # The record's cwd is what Claude reads project settings from; the
-    # process's own cwd is the fallback, and nothing at all means "unknown".
-    cwd = rec.get('cwd') if isinstance(rec.get('cwd'), str) and os.path.isabs(rec['cwd']) else ''
-    if not cwd:
-        try:
-            cwd = os.readlink('/proc/%d/cwd' % pid)
-        except OSError:
-            cwd = ''
-    mode, reason = claude_effective_mode(argv, cwd)
-    if reason:
-        return None, 'cannot establish the permission mode of Claude pid %d: %s' % (pid, reason)
-    return mode, None
-
-
 def claude_send_prompt(target, text):
     return (
         'You relay exactly one message and do nothing else.\n'
@@ -2519,11 +2363,11 @@ def claude_send(text, target=None):
         return False, ('Claude inbox delivery cannot confirm that the conversation accepted the message '
                        '(a recipient in another permission mode holds it); set '
                        'LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1 to submit anyway (issue #163)')
+    if CLAUDE_SEND_MODE not in CLAUDE_PERMISSION_MODES:
+        return False, ('LOCAL_WEBHOOK_CLAUDE_SEND_MODE=%r is not a Claude permission mode (expected one of %s)'
+                       % (CLAUDE_SEND_MODE, ', '.join(CLAUDE_PERMISSION_MODES)))
     target = claude_target_socket() if target is None else target
     reason = claude_socket_invalid_reason(target)
-    if reason:
-        return False, reason
-    mode, reason = claude_target_mode(target)
     if reason:
         return False, reason
     msg = text if len(text) <= CLAUDE_MSG_MAX else text[:CLAUDE_MSG_MAX - 3] + '...'
@@ -2535,7 +2379,7 @@ def claude_send(text, target=None):
             '--model', CLAUDE_SEND_MODEL,
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
             '--tools', 'SendMessage,ToolSearch', '--allowedTools', 'SendMessage',
-            '--permission-mode', mode, '--no-session-persistence', '--disable-slash-commands']
+            '--permission-mode', CLAUDE_SEND_MODE, '--no-session-persistence', '--disable-slash-commands']
     try:
         p = subprocess.run(argv, input=claude_send_prompt(target, msg).encode('utf-8'),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
