@@ -242,7 +242,7 @@ sharing the same topic.
 An entry may also be an object with `ignoreSenders`: events on that topic whose
 sender matches are dropped as echoes of the session's own actions (pass
 `ignore_senders` to `webhook_subscribe`, or hand-edit). `"@self"` resolves to
-`LOCAL_WEBHOOK_SELF`. Since 0.23.0 this is a **pure sender mute**, with no
+`LOCAL_WEBHOOK_SELF`; A later rewrite of `$LOCAL_WEBHOOK_STATE_DIR`/`self.env` (a swapped token) takes effect without a restart; an unchanged or missing file keeps the startup value, so an explicit `LOCAL_WEBHOOK_SELF` holds until then. Since 0.23.0 this is a **pure sender mute**, with no
 exemption for any event. Through 0.22.x a hardcoded set of GitHub CI-outcome
 events (`workflow_run`, `check_run`, …) overrode it — their sender is merely
 who triggered the run, so muting your own login also muted your own build

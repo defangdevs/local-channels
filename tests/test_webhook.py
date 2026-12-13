@@ -529,6 +529,44 @@ class TestPredicates(StateDirCase):
             self.assertIsNotNone(ok(bad), 'accepted malformed predicate %r' % (bad,))
 
 
+class TestCurrentSelf(StateDirCase):
+    """#185: "@self" follows a rewritten self.env without a restart."""
+
+    def write_self(self, login):
+        path = os.path.join(self.state, 'self.env')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('LOCAL_WEBHOOK_SELF=%s\n' % login)
+        return path
+
+    def test_file_change_after_start_wins(self):
+        path = self.write_self('old-bot')
+        mod = self.load(LOCAL_WEBHOOK_SELF='old-bot')
+        self.assertEqual(mod.current_self(), 'old-bot')
+        self.write_self('new-bot')
+        os.utime(path, ns=(1, 2 * 10**18))
+        self.assertEqual(mod.current_self(), 'new-bot')
+        e = {'topic': 'github:o/r', 'ignoreSenders': ['@self'], 'include': None,
+             'exclude': None}
+        self.assertFalse(mod.entry_forwards(e, 'new-bot', 'issue_comment', {}))
+        self.assertTrue(mod.entry_forwards(e, 'old-bot', 'issue_comment', {}))
+
+    def test_failed_read_is_not_cached(self):
+        path = self.write_self('old-bot')
+        mod = self.load(LOCAL_WEBHOOK_SELF='old-bot')
+        self.write_self('new-bot')
+        os.utime(path, ns=(1, 2 * 10**18))
+        os.chmod(path, 0)
+        if os.access(path, os.R_OK):
+            self.skipTest('permissions are not enforced (root)')
+        self.assertEqual(mod.current_self(), 'old-bot')   # fallback, not cached
+        os.chmod(path, 0o600)                              # stat (mtime/size) unchanged
+        self.assertEqual(mod.current_self(), 'new-bot')
+
+    def test_explicit_override_kept_while_file_unchanged(self):
+        mod = self.load(LOCAL_WEBHOOK_SELF='hand-picked')
+        self.assertEqual(mod.current_self(), 'hand-picked')
+
+
 class TestRouteEvent(StateDirCase):
     def entry(self, topic, **kw):
         e = {'topic': topic}
@@ -5610,6 +5648,27 @@ class TestSpoolEndToEnd(EndToEndCase):
         self.handshake(peer)
         msg = self.read_peer_line(peer)
         self.assertEqual(msg['params']['meta']['delivery'], 'gh-self-1')
+
+    def test_self_follows_a_rewritten_self_env_through_a_live_peer(self):
+        """#185: a normal subscription (generated default exclude) on a running
+        peer. After self.env is rewritten, the NEW login's own echo is dropped
+        and the OLD login's event is delivered, with no restart."""
+        r = self.cli('subscribe', 'o/r', '--note', 'self follow', session='rot',
+                     extra_env={'LOCAL_WEBHOOK_SELF': 'old-bot'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.start_daemon()
+        peer = self.start_peer('rot', LOCAL_WEBHOOK_SELF='old-bot')
+        self.handshake(peer)
+        env_file = os.path.join(self.state, 'self.env')
+        with open(env_file, 'w', encoding='utf-8') as f:
+            f.write('LOCAL_WEBHOOK_SELF=new-bot\n')
+        os.utime(env_file, ns=(1, 2 * 10**18))     # a stat that surely differs
+        for who, delivery in (('new-bot', 'gh-rot-new'), ('old-bot', 'gh-rot-old')):
+            body = dict(self.ISSUE, sender={'login': who})
+            self.assertEqual(self.post(body, delivery=delivery), (200, 'ok'))
+        msg = self.read_peer_line(peer)
+        self.assertEqual(msg['params']['meta']['delivery'], 'gh-rot-old')
+        self.assertTrue(self.no_line(peer, 1.5), 'the new login\'s own echo was delivered')
 
     def test_backlog_waits_for_the_settle_time_after_the_handshake(self):
         """0.39.1: Claude Code registers its channel handler only after it

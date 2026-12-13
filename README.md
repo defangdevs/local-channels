@@ -244,7 +244,7 @@ to handle one stale event.
 ### Echo muting
 
 `ignore_senders` drops events on a topic whose sender matches — the session's own
-comments and edits coming back at it. `"@self"` resolves to `LOCAL_WEBHOOK_SELF`.
+comments and edits coming back at it. `"@self"` resolves to `LOCAL_WEBHOOK_SELF`, or to a later-rewritten `self.env` in the state dir (no restart; an unchanged or missing file keeps the startup value).
 Since 0.23.0 it is a **pure sender mute**: nothing is exempt from it. Through
 0.22.x a hardcoded set of GitHub CI-outcome events (`workflow_run`,
 `check_run`, …) overrode it, on the reasoning that their sender is merely
