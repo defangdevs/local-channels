@@ -7218,6 +7218,12 @@ def main(argv=None):
     if CLI:
         return run_cli(CLI_ARGV)
     os.makedirs(STATE_DIR, exist_ok=True)
+    if not RECEIVER_ONLY and CLAUDE_SEND and not SPOOL_ENABLED and not CLAUDE_SEND_UNCONFIRMED_OK:
+        # The receiver broadcasts to this peer and answers 200; the peer would
+        # refuse each delivery and, with no spool, nothing would keep it (#163).
+        print('local-webhook: Claude inbox delivery without the durable spool requires '
+              'LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1; exiting', file=sys.stderr)
+        sys.exit(1)
     if not RECEIVER_ONLY:
         start_peer()
     if CODEX_PEER:

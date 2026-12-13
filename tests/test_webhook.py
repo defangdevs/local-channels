@@ -5409,6 +5409,18 @@ class TestClaudeSendEndToEnd(EndToEndCase):
         self.assertIn('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED', body)
 
 
+    def test_spool_off_peer_in_send_mode_refuses_to_start(self):
+        # Separate receiver and peer processes: the receiver cannot know the
+        # peer's mode, so the peer must not register to lose events.
+        self.start_daemon(LOCAL_WEBHOOK_SPOOL='off')
+        env = self.base_env(LOCAL_WEBHOOK_SESSION='sendsess', LOCAL_WEBHOOK_PORT='0',
+                            LOCAL_WEBHOOK_SPOOL='off', LOCAL_WEBHOOK_CLAUDE_DELIVERY='send')
+        p = subprocess.run([PYTHON, WEBHOOK_PY], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertEqual(p.returncode, 1, p.stderr.decode())
+        self.assertIn('LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED', p.stderr.decode())
+
+
 class TestBodyCap(EndToEndCase):
     """Issue #105: the ingress refuses an oversized body before reading it."""
 
