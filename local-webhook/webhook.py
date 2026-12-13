@@ -1377,7 +1377,40 @@ def scalar_eq(a, b):
     return a == b
 
 
-def match_predicate(pred, payload):
+SELF_TOKEN = '@self'
+
+
+def _self_values(op, vals, self_login):
+    """Resolve the "@self" placeholder in a leaf's value list.
+
+    "@self" is the login this session acts as (LOCAL_WEBHOOK_SELF), the same
+    meaning it has in ignoreSenders, so a rule can say "assigned to me" or
+    "review requested from me" without a consumer hardcoding a login that
+    differs per box and per token. Returns (values, permissive):
+      - self_login a non-empty string: "@self" becomes that login (and, for
+        `contains`/`notContains`, "@<login>", the form of a mention);
+      - self_login '' (unresolved): "@self" is dropped, so it matches
+        nothing — the same direction ignoreSenders takes ("@self" mutes
+        nobody);
+      - self_login None (a probe judging from outside, which cannot know the
+        login): permissive=True, and the caller lets the leaf pass either
+        way, so a spool built from it is a superset and the session that
+        does know the login has the last word.
+    Logins are case-insensitive on GitHub, so a resolved login is compared
+    case-insensitively against a string value.
+    """
+    if SELF_TOKEN not in vals:
+        return vals, False
+    if self_login is None:
+        return vals, True
+    rest = [x for x in vals if x != SELF_TOKEN]
+    if self_login:
+        rest.append(('@' + self_login) if op in ('contains', 'notContains')
+                    else self_login)
+    return rest, False
+
+
+def match_predicate(pred, payload, self_login=''):
     """True iff the predicate matches the payload.
 
     A malformed node matches NOTHING, loudly: for `include` that mutes, for
@@ -1388,16 +1421,24 @@ def match_predicate(pred, payload):
     """
     if isinstance(pred, dict):
         if 'any' in pred and isinstance(pred['any'], list):
-            return any(match_predicate(x, payload) for x in pred['any'])
+            return any(match_predicate(x, payload, self_login) for x in pred['any'])
         if 'all' in pred and isinstance(pred['all'], list):
-            return all(match_predicate(x, payload) for x in pred['all'])
+            return all(match_predicate(x, payload, self_login) for x in pred['all'])
         ops = [k for k in LEAF_OPS if k in pred]
         if isinstance(pred.get('path'), str) and pred['path'] and len(ops) == 1 \
                 and isinstance(pred[ops[0]], list):
             op = ops[0]
             v = get_path(payload, pred['path'])
-            hit = (substr_hit(v, pred[op]) if op in ('contains', 'notContains')
-                   else any(scalar_eq(v, x) for x in pred[op]))
+            vals, permissive = _self_values(op, pred[op], self_login)
+            if permissive:
+                return True
+            if op in ('contains', 'notContains'):
+                hit = substr_hit(v, vals)
+            else:
+                hit = any(scalar_eq(v, x)
+                          or (isinstance(v, str) and isinstance(x, str) and x == self_login
+                              and self_login and v.lower() == x.lower())
+                          for x in vals)
             return not hit if op in ('notIn', 'notContains') else hit
     print('local-webhook: malformed predicate node %.200r — matching nothing' % (pred,),
           file=sys.stderr)
@@ -1470,6 +1511,7 @@ _SELF_DEFAULT = object()
 
 def entry_forwards(e, sender, event, payload=None, self_login=_SELF_DEFAULT,
                    source='', key='', at=None):
+    me = SELF if self_login is _SELF_DEFAULT else self_login
     if e['include'] is not None or e['exclude'] is not None:
         # Most GitHub payloads carry no field of their own named "event" (the
         # X-GitHub-Event header is passed to us separately), so a predicate
@@ -1483,16 +1525,15 @@ def entry_forwards(e, sender, event, payload=None, self_login=_SELF_DEFAULT,
         # case-insensitive; `sender` here is already the exact string GitHub
         # sent, unmodified) without a case-sensitive 'sender.login' trap.
         ctx.setdefault('_senderLower', sender.lower() if sender else None)
-        if e['exclude'] is not None and match_predicate(e['exclude'], ctx):
+        if e['exclude'] is not None and match_predicate(e['exclude'], ctx, me):
             return False
         include = merge_include(e['include'], learned_numbers(
             e, source, key, event, payload, now_ms() if at is None else at))
-        if include is not None and not match_predicate(include, ctx):
+        if include is not None and not match_predicate(include, ctx, me):
             return False
     if not e['ignoreSenders'] or not sender:
         return True
     sl = sender.lower()
-    me = SELF if self_login is _SELF_DEFAULT else self_login
     for x in e['ignoreSenders']:
         name = me if x == '@self' else x
         if name and name.lower() == sl:

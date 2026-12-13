@@ -457,6 +457,37 @@ class TestPredicates(StateDirCase):
         echo = dict(self.P, sender={'login': 'defangdevs'})
         self.assertFalse(self.m(mention, echo))
 
+    def test_self_placeholder_resolves_to_the_login(self):
+        # "@self" in in/notIn/contains means the login this session acts as,
+        # as it already does in ignoreSenders, so a rule need not hardcode it.
+        P = dict(self.P, requested_reviewer={'login': 'BoxLogin'},
+                 comment={'body': 'please look, @boxlogin'})
+        rr = {'all': [{'path': 'requested_reviewer.login', 'in': ['@self']},
+                      {'path': 'sender.login', 'notIn': ['@self']}]}
+        mp = self.mod.match_predicate
+        self.assertTrue(mp(rr, P, 'boxlogin'))          # logins are case-insensitive
+        self.assertFalse(mp(rr, P, 'someoneelse'))      # another reviewer
+        self.assertFalse(mp(rr, dict(P, sender={'login': 'boxlogin'}), 'boxlogin'))  # self-sent
+        self.assertFalse(mp(rr, dict(P, requested_reviewer=None), 'boxlogin'))
+        self.assertTrue(mp({'path': 'comment.body', 'contains': ['@self']}, P, 'boxlogin'))
+        self.assertFalse(mp({'path': 'comment.body', 'contains': ['@self']}, P, 'other'))
+
+    def test_self_placeholder_unresolved_matches_nothing(self):
+        # No known login: "@self" is dropped, so `in` never matches and
+        # `notIn` passes, the direction ignoreSenders takes.
+        mp = self.mod.match_predicate
+        self.assertFalse(mp({'path': 'sender.login', 'in': ['@self']}, self.P, ''))
+        self.assertTrue(mp({'path': 'sender.login', 'notIn': ['@self']}, self.P, ''))
+        self.assertFalse(mp({'path': 'comment.body', 'contains': ['@self']}, self.P, ''))
+
+    def test_self_placeholder_unknown_probe_is_permissive(self):
+        # A probe judging from outside cannot know the login (None): it must
+        # let such a leaf pass so the spool is a superset.
+        mp = self.mod.match_predicate
+        self.assertTrue(mp({'path': 'sender.login', 'in': ['@self']}, self.P, None))
+        self.assertTrue(mp({'path': 'sender.login', 'notIn': ['@self']}, self.P, None))
+        self.assertFalse(mp({'path': 'sender.login', 'in': ['x']}, self.P, None))
+
     def test_malformed_nodes_match_nothing(self):
         for bad in ('nope', {'path': 'action'}, {'path': 'action', 'in': 'opened'},
                     {'path': 'action', 'in': ['a'], 'notIn': ['b']}, {'any': 'x'}, {}, None,

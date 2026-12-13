@@ -319,6 +319,22 @@ contains nothing, and a leaf carries exactly **one** of the four operators.
 There is no regex: payload text is hostile, and a pathological pattern in
 somebody else's comment body would stall the daemon.
 
+`"@self"` inside an `in` / `notIn` value list means the login this session acts
+as (`LOCAL_WEBHOOK_SELF`), the same meaning it has in `ignoreSenders`; inside
+`contains` / `notContains` it means the mention `@<login>`. A shared policy can
+then say "assigned to me" or "review requested from me" without naming a login
+that differs per box and per token:
+
+```json
+{ "all": [ { "path": "action", "in": ["review_requested"] },
+           { "path": "requested_reviewer.login", "in": ["@self"] },
+           { "path": "sender.login", "notIn": ["@self"] } ] }
+```
+
+A resolved login is compared case-insensitively. With no login known, `@self`
+matches nothing (`in` fails, `notIn` passes), as it mutes nobody in
+`ignoreSenders`.
+
 ```json
 { "topic": "github:defangdevs/*",
   "include": { "any": [
