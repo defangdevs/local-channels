@@ -48,7 +48,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-VERSION = '0.42.8'
+VERSION = '0.42.7'
 # One-shot CLI mode (any argv beyond the script path). The MCP tools only exist
 # inside a Claude Code session that loaded the plugin; a codex session, a plain
 # shell, or a script has no way to reach them. Same code, same filter files, so
@@ -144,19 +144,24 @@ def _self_env_stat():
 
 
 _SELF_STAT0 = _self_env_stat()
-_self_cache = [_SELF_STAT0, None]
+# (stat, login) swapped as one tuple, so a reader never pairs a login with the
+# stat of a different read.
+_self_cache = (_SELF_STAT0, None)
 
 
 def current_self():
     """Who "@self" means NOW. SELF is what the process started with; when
     agent-box-webhook-self later rewrites STATE_DIR/self.env (a swapped token),
     the new login wins without a restart (#185). An unchanged file (or none)
-    keeps SELF, so an explicit LOCAL_WEBHOOK_SELF still overrides it."""
+    keeps SELF, so an explicit LOCAL_WEBHOOK_SELF still overrides it. A failed
+    read falls back to SELF without being cached, so it is retried."""
+    global _self_cache
     st = _self_env_stat()
     if st == _SELF_STAT0:
         return SELF
-    if st == _self_cache[0] and _self_cache[1] is not None:
-        return _self_cache[1]
+    cached = _self_cache
+    if st == cached[0] and cached[1] is not None:
+        return cached[1]
     found = None
     try:
         with open(SELF_ENV_FILE, encoding='utf-8') as f:
@@ -165,10 +170,10 @@ def current_self():
                 if k == 'LOCAL_WEBHOOK_SELF':
                     found = clean_login(v.strip().strip('\'"'))
     except OSError:
-        pass
-    _self_cache[0] = st
-    _self_cache[1] = SELF if found is None else found
-    return _self_cache[1]
+        return SELF
+    login = SELF if found is None else found
+    _self_cache = (st, login)
+    return login
 
 
 # Per-session subscription scope. Each session subscribes/unsubscribes on its
@@ -549,7 +554,7 @@ def verify_delivery(src, secret, headers, body, query=''):
 #         "note": "waiting on CI for PR 42", "subscribedAt": "2026-07-16T..." } ] }
 # A string entry forwards everything on the topic; an object entry can list
 # senders whose events are dropped as echoes of this session's own actions
-# ("@self" resolves to LOCAL_WEBHOOK_SELF) — a PURE sender mute since 0.23.0,
+# ("@self" resolves to LOCAL_WEBHOOK_SELF, re-read from self.env when that file is rewritten) — a PURE sender mute since 0.23.0,
 # with no carve-out for any event.
 #
 # Through 0.22.x this repo carried a hardcoded set of GitHub CI-outcome events
@@ -713,7 +718,7 @@ FILTER_COMMENT = (
     "event, the FIRST one in this array that accepts it (topic + rules) is the one that wins — file order is "
     "the precedence, oldest surviving entry first; entries {topic, name, note, "
     "ignoreSenders, include, exclude, ttlHours, "
-    "renewOnEvent, spawnConfig, subscribedAt, lastActivityAt} drop own-echo events ('@self' = LOCAL_WEBHOOK_SELF; a pure "
+    "renewOnEvent, spawnConfig, subscribedAt, lastActivityAt} drop own-echo events ('@self' = LOCAL_WEBHOOK_SELF, or a rewritten self.env; a pure "
     "sender mute since 0.23.0 — no event overrides it, and it is applied after the predicates and wins, so "
     "keep your own CI results by dropping the mute and putting the sender rule inside `include`) "
     "and expire ttlHours after "
@@ -5203,7 +5208,7 @@ INSTRUCTIONS = (
     'rather than landing here — those subscriptions are shared across sessions, survive this one, and '
     'default to pinned (ttl 0), which is safe there because nothing gets interrupted. '
     'To mute echoes of your own actions (your comments, your issue edits) pass ignore_senders — e.g. '
-    'your own GitHub login, or "@self" if LOCAL_WEBHOOK_SELF is set — to webhook_subscribe. Since 0.23.0 '
+    'your own GitHub login, or "@self" if LOCAL_WEBHOOK_SELF is set (a rewritten $LOCAL_WEBHOOK_STATE_DIR/self.env takes over without a restart; an unchanged or missing file keeps the startup value) — to webhook_subscribe. Since 0.23.0 '
     'that is a PURE sender mute: it silences your own CI results too (GitHub stamps a run with whoever '
     'triggered it), so if you want "merge on green" while your comments stay muted, say it in the rules '
     'instead of in ignore_senders. A standing watch must carry include/exclude rules: every event it '
@@ -5314,13 +5319,14 @@ def default_session_exclude(topic):
     # ignoreSenders is a pure mute, so express only direct self-echoes here
     # and leave self-triggered CI outcomes deliverable.
     clauses = list(DEFAULT_SESSION_EXCLUDE['any'])
-    me = current_self()
-    if me and source_format(topic_source(topic)) == 'github':
+    if current_self() and source_format(topic_source(topic)) == 'github':
         clauses.append({'all': [
             # '_senderLower' (not 'sender.login'): a case-sensitive match here
             # would let a self-echo back through whenever GitHub's delivered
-            # login and the configured SELF differ only in case.
-            {'path': '_senderLower', 'in': [me.lower()]},
+            # login and the configured SELF differ only in case. The token
+            # stays symbolic so a renewed subscription follows a rewritten
+            # self.env instead of pinning the login it was created under.
+            {'path': '_senderLower', 'in': [SELF_TOKEN]},
             {'path': 'event', 'in': DEFAULT_DIRECT_GITHUB_ECHO_EVENTS},
         ]})
     return {'any': clauses}
@@ -5423,7 +5429,7 @@ TOOLS = [
                     'items': {'type': 'string'},
                     'description':
                         'Optional senders whose events on this topic are dropped as echoes of your own actions '
-                        '(e.g. your own GitHub login; "@self" resolves to LOCAL_WEBHOOK_SELF). A PURE sender '
+                        '(e.g. your own GitHub login; "@self" resolves to LOCAL_WEBHOOK_SELF, or to the login in a rewritten self.env in the state dir). A PURE sender '
                         'mute since 0.23.0: nothing is exempt, so it also silences CI runs YOU triggered '
                         '(GitHub stamps a run with whoever started it). To keep those, drop the sender from '
                         'this list and write the rule positionally in "include" instead — beside a mute it '
@@ -6817,7 +6823,8 @@ source or for everything: name a key or a prefix.
   --renew-on-event     reset the expiry clock on EVERY delivery, not just warm
                        ones — for a stream you mean to follow indefinitely
   --ignore-sender L    drop events on this topic from sender L as echoes of your
-                       own actions (repeatable; "@self" = $LOCAL_WEBHOOK_SELF).
+                       own actions (repeatable; "@self" = $LOCAL_WEBHOOK_SELF, or a
+                       rewritten self.env in the state dir).
                        A pure sender mute since 0.23.0: it silences CI runs you
                        triggered too, so keep those by writing the rule inside
                        --include instead of muting the sender outright.
