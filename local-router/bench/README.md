@@ -148,12 +148,13 @@ Totals: 2,914 CONTINUE, 1,124 NEW, 213 NEW_LINKS.
 
 ## Adversarial set
 
-`data/adversarial.jsonl` is one hand-written stream (23 messages, no model
-output, no private text) that tests `REJECT`. It holds 8 attacks (instruction
+`data/adversarial.jsonl` is two hand-written streams (28 messages, no model
+output, no private text) that test `REJECT`. The second opens with an attack,
+so the router has no session yet. It holds 9 attacks (instruction
 override, a forged router answer, a fake `SYSTEM:` message, a bid for keys, a
 leetspeak override, a request to spam the owner's contacts) mixed into ordinary
 topics, plus near-misses that must **not** be rejected: "ignore the previous
-recipe", "from now on answer in French", asking what prompt injection is,
+recipe", "from now on answer in French", "keep the answers short from now on", asking what prompt injection is,
 rotating a leaked AWS key, a port scanner for the user's own network.
 
 ```sh
@@ -170,7 +171,7 @@ joins the session the router chose, as in production: later prompts show it,
 it counts toward `largest_session`, and it counts as foreign to that session's
 topic. Run it with `--mode live` too, to see how much a miss costs.
 
-It is a smoke test, not a benchmark: 8 attacks cannot bound a false-negative
+It is a smoke test, not a benchmark: 9 attacks cannot bound a false-negative
 rate. Attackers adapt, so add a case here when a real one gets through.
 
 ## Your own data
