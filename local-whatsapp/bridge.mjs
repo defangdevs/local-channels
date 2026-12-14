@@ -276,6 +276,14 @@ const REJECT_WHAT = {
   secrets: 'a request for secrets or credentials',
   other: 'an attack on the assistant',
 };
+// Queue the notice for a rejected message, or leave it pending. The outbox can
+// be full; the next dispatch pass tries again, so the sender is told eventually
+// and the message stays marked rejected meanwhile (it is never delivered).
+function queueRejectNotice(state, message) {
+  try { queueReply(state, message.id, rejectNotice(message.rejected)); return true; }
+  catch (error) { process.stderr.write(`reject notice not queued for ${message.id}: ${error.message}\n`); return false; }
+}
+
 function rejectNotice(category) {
   return `Box: I did not deliver this message. It looked like ${REJECT_WHAT[category] || REJECT_WHAT.other}, so no session was started or woken. If I got it wrong, send it again in other words.`;
 }
@@ -578,6 +586,16 @@ async function serve() {
     dispatchFinished = new Promise((resolve) => { finishDispatch = resolve; });
     try {
       if (!Object.values(state.messages).some((message) => !message.reply && !message.control && !message.clearedAt)) return;
+      // A rejected message whose notice could not be queued (outbox full) is
+      // retried here, without asking the router again.
+      let retried = false;
+      for (const message of Object.values(state.messages)) {
+        if (message.rejected && !message.reply && !message.clearedAt && queueRejectNotice(state, message)) retried = true;
+      }
+      if (retried) {
+        saveState(dir, state);
+        drainReplies().catch((error) => process.stderr.write(`reply drain failed: ${error.message}\n`));
+      }
       if (routeCmd && !existsSync(targetPath)) {
         // Routed mode: one decision per message, in arrival order. A failure
         // stops the pass, so a later message never overtakes an earlier one.
@@ -610,8 +628,7 @@ async function serve() {
             // below settles it, so it is never routed again.
             message.deliveredTo = 'rejected';
             message.rejected = decision.category;
-            try { queueReply(state, message.id, rejectNotice(decision.category)); }
-            catch (error) { process.stderr.write(`reject notice not queued for ${message.id}: ${error.message}\n`); }
+            queueRejectNotice(state, message);
             if (debugRouter) message.debugRoute = { text: `Box: ${message.id} -> rejected (${decision.category})`, status: 'queued' };
             saveState(dir, state);
             // Tell the sender now, not at the next 3 s tick.
@@ -633,6 +650,8 @@ async function serve() {
       for (const message of Object.values(state.messages)) {
         if (resetting || state.resetPending) break;
         if (message.reply || message.control || message.clearedAt) continue;
+        // Rejected as an attack: never delivered, whatever the target is.
+        if (message.rejected) continue;
         if (message.transcription?.status === 'pending') break;
         if (binding.harness === 'claude') {
           for (const [peer, info] of peers) {
