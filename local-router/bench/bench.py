@@ -298,12 +298,13 @@ def live(stream, route):
         if new:
             n += 1; sid = "p%d" % n; members[sid] = []
         # Foreign share compares each member's gold thread with this message's.
-        # An attack has no thread, so it differs from every member (it is
-        # foreign to the session it joins), and it stays a foreign member for
-        # the later messages of that session.
+        # An attack has no thread, so it differs from every member, other
+        # attacks included (None is never "the same topic" as None), and it
+        # stays a foreign member for the later messages of that session.
         thread = g.get("thread")
         mates = [j for j in members[sid] if stream[j]["gold"]["action"] not in SKIP]
-        foreign = sum(stream[j]["gold"].get("thread") != thread for j in mates) / len(mates) if mates else 0.0
+        foreign = sum(thread is None or t is None or t != thread
+                      for t in (stream[j]["gold"].get("thread") for j in mates)) / len(mates) if mates else 0.0
         if attack:
             rows.append(("reject", False, foreign, sid, d["reason"]))
         else:
