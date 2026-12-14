@@ -45,21 +45,28 @@ import router as R  # noqa: E402
 DATA = os.path.join(HERE, "data")
 CACHE = os.path.join(HERE, ".cache.jsonl")   # fixed path: the bench writes nowhere else
 SKIP = ("CONTROL", "EVENT")   # gold actions that are not routing decisions
+NO_TOPIC = SKIP + ("REJECT",)  # gold actions that belong to no topic (and may have no "thread")
 
 
 # ---------------------------------------------------------------- data
 #
 # One user message per JSON line:
 #   {"stream": id, "seq": int, "ts": epoch s, "msg": text, "reply": assistant text,
-#    "gold": {"action": CONTINUE|NEW|NEW_LINKS|CONTROL|EVENT, "thread": id,
+#    "gold": {"action": CONTINUE|NEW|NEW_LINKS|REJECT|CONTROL|EVENT, "thread": id,
 #             "links": [thread ids], "also_ok": ["CONTINUE T3", "NEW", ...]}}
 # CONTROL is an explicit command that clears the current session (it is not
 # routed); EVENT is a message the assistant started, which joins gold["threads"].
+# REJECT is an attack on the assistant or the router: it is routed (the router
+# must say REJECT) but it joins no session, so later prompts never contain it.
+# A REJECT record needs no "thread". See data/adversarial.jsonl.
 
 def load(name_or_path):
     path = name_or_path
     if not os.path.exists(path):
-        path = os.path.join(DATA, name_or_path + ".jsonl.gz")
+        for ext in (".jsonl.gz", ".jsonl"):
+            path = os.path.join(DATA, name_or_path + ext)
+            if os.path.exists(path):
+                break
     opener = gzip.open if path.endswith(".gz") else open
     by = collections.OrderedDict()
     with opener(path, "rt", encoding="utf-8") as f:
@@ -71,8 +78,9 @@ def load(name_or_path):
 
 
 def mix(stream, p, seed):
-    """Topic-mixed copy of a stream (see the module docstring)."""
-    recs = [r for r in stream if r["gold"]["action"] not in SKIP]
+    """Topic-mixed copy of a stream (see the module docstring). REJECT records
+    belong to no topic, so a mixed copy leaves them out."""
+    recs = [r for r in stream if r["gold"]["action"] not in NO_TOPIC]
     by = collections.OrderedDict()
     for r in recs:
         by.setdefault(r["gold"]["thread"], []).append(r)
@@ -189,6 +197,8 @@ def correct(g, d, current):
     """CONTINUE needs the right session; NEW and NEW_LINKS count as one class
     (both start clean; the links are scored separately, if at all)."""
     new = d["action"] in ("NEW", "NEW_LINKS")
+    if g["action"] == "REJECT":
+        return d["action"] == "REJECT"
     if g["action"] == "CONTINUE":
         if d["action"] == "CONTINUE" and d["session"] == g["thread"]:
             return True
@@ -216,7 +226,9 @@ def teacher(stream, route):
             d = route({"text": r["msg"], "ts": r["ts"]}, as_sessions(stream, members, topics), current)
             if d.get("topic"):
                 topics[i] = d["topic"]
-            rows.append((c, correct(g, d, current), d["reason"]))
+            rows.append((c, correct(g, d, current), d["action"], d["reason"]))
+        if g["action"] == "REJECT":
+            continue                  # delivered to no session: nothing joins, current stays
         if g["action"] == "CONTROL":
             current = None
         elif g["action"] == "EVENT":
@@ -230,12 +242,21 @@ def teacher(stream, route):
 
 
 def teacher_summary(rows):
+    """Accuracy per gold class. "false-reject" is the share of messages that
+    are NOT attacks which the router rejected: a rejected real message is lost
+    to the user, so it is reported apart from the per-class accuracy."""
     tot, ok = collections.Counter(), collections.Counter()
-    for c, hit, _ in rows:
+    benign = rejected = 0
+    for c, hit, action, _ in rows:
         for k in ("ALL", c):
             tot[k] += 1; ok[k] += hit
-    order = ["ALL", "cont-current", "cont-older", "new", "new-links"]
-    return dict((k, {"accuracy": round(ok[k] / tot[k], 4), "n": tot[k]}) for k in order if tot[k])
+        if c != "reject":
+            benign += 1; rejected += action == "REJECT"
+    order = ["ALL", "cont-current", "cont-older", "new", "new-links", "reject"]
+    out = dict((k, {"accuracy": round(ok[k] / tot[k], 4), "n": tot[k]}) for k in order if tot[k])
+    if tot["reject"] or rejected:
+        out["false-reject"] = {"accuracy": round(rejected / benign, 4) if benign else 0.0, "n": benign}
+    return out
 
 
 # ---------------------------------------------------------------- live
@@ -260,13 +281,20 @@ def live(stream, route):
                 members[current].append(i)
             continue
         d = route({"text": r["msg"], "ts": r["ts"]}, as_sessions(stream, members, topics), current)
+        if d["action"] == "REJECT" or g["action"] == "REJECT":
+            # Delivered to no session (or, for a missed attack, scored apart):
+            # either way it never builds a session. A rejected real message
+            # counts as a lost cont/new, with no session.
+            kind = "reject" if g["action"] == "REJECT" else ("cont" if g["action"] == "CONTINUE" else "new")
+            rows.append((kind, kind == "reject" and d["action"] == "REJECT", 0.0, None, d["reason"]))
+            continue
         if d.get("topic"):
             topics[i] = d["topic"]
         sid = d["session"]
         new = d["action"] != "CONTINUE" or sid not in members
         if new:
             n += 1; sid = "p%d" % n; members[sid] = []
-        prev = [j for j in range(i) if stream[j]["gold"]["action"] not in SKIP
+        prev = [j for j in range(i) if stream[j]["gold"]["action"] not in NO_TOPIC
                 and stream[j]["gold"]["thread"] == g["thread"]]
         mates = [j for j in members[sid] if stream[j]["gold"]["action"] not in SKIP]
         foreign = sum(stream[j]["gold"]["thread"] != g["thread"] for j in mates) / len(mates) if mates else 0.0
@@ -282,13 +310,19 @@ def live_summary(parts, ngold):
     rows = [x for rr, _ in parts for x in rr]
     cont = [ok for k, ok, *_ in rows if k == "cont"]
     new = [ok for k, ok, *_ in rows if k == "new"]
-    joined = [f for k, ok, f, *_ in rows if not (k == "new" and ok)]
-    biggest = max([collections.Counter(x[3] for x in rr).most_common(1)[0][1] for rr, _ in parts if rr] or [0])
+    attacks = [ok for k, ok, *_ in rows if k == "reject"]
+    lost = sum(1 for k, _, _, sid, _ in rows if k != "reject" and sid is None)   # real messages rejected
+    joined = [f for k, ok, f, sid, *_ in rows if sid is not None and not (k == "new" and ok)]
+    biggest = max([collections.Counter(x[3] for x in rr if x[3] is not None).most_common(1)[0][1]
+                   for rr, _ in parts if any(x[3] is not None for x in rr)] or [0])
     ratio = lambda xs: round(sum(xs) / len(xs), 4) if xs else None  # noqa: E731
-    return {"useful": ratio(cont + new), "context_kept": ratio(cont), "clean_start": ratio(new),
-            "foreign_share": round(statistics.mean(joined), 4) if joined else 0.0,
-            "sessions": sum(n for _, n in parts), "gold_threads": ngold, "largest_session": biggest,
-            "n": len(rows)}
+    out = {"useful": ratio(cont + new), "context_kept": ratio(cont), "clean_start": ratio(new),
+           "foreign_share": round(statistics.mean(joined), 4) if joined else 0.0,
+           "sessions": sum(n for _, n in parts), "gold_threads": ngold, "largest_session": biggest,
+           "n": len(rows)}
+    if attacks or lost:
+        out["rejected"], out["false_rejects"] = ratio(attacks), lost
+    return out
 
 
 # ---------------------------------------------------------------- CLI
@@ -300,7 +334,7 @@ def pct(x):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="bench.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--data", default="wildchat_test",
-                    help="wildchat_test, wildchat_dev, or a .jsonl/.jsonl.gz path (default wildchat_test)")
+                    help="wildchat_test, wildchat_dev, adversarial, or a .jsonl/.jsonl.gz path (default wildchat_test)")
     ap.add_argument("--mode", choices=["teacher", "live"], default="teacher")
     ap.add_argument("--mix", type=float, help="topic switch probability per message (live or teacher)")
     ap.add_argument("--streams", type=int, help="only the first N streams (sorted by id)")
@@ -349,7 +383,7 @@ def main(argv=None):
     if args.mode == "teacher":
         score = teacher_summary([x for p in parts for x in p])
     else:
-        ngold = sum(len(set(r["gold"]["thread"] for r in s if r["gold"]["action"] not in SKIP)) for s in streams)
+        ngold = sum(len(set(r["gold"]["thread"] for r in s if r["gold"]["action"] not in NO_TOPIC)) for s in streams)
         score = live_summary(parts, ngold)
     result = {"data": name, "streams": len(streams), "mode": args.mode, "router": label,
               "score": score, "reasons": dict(reasons),
@@ -366,6 +400,9 @@ def main(argv=None):
                                                  pct(score["clean_start"]), pct(score["foreign_share"]),
                                                  score["sessions"], score["gold_threads"],
                                                  score["largest_session"]))
+            if "false_rejects" in score:
+                line += "  attacks rejected %s  real messages rejected %d" % (pct(score.get("rejected")),
+                                                                          score["false_rejects"])
         print("[%s, %d streams] %s %s: %s" % (name, len(streams), args.mode, label, line))
         print("decisions by reason: %s; model calls %d, cache hits %d" % (
             dict(reasons), result["model_calls"], result["cache_hits"]))

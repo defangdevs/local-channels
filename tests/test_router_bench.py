@@ -122,6 +122,71 @@ class Scoring(unittest.TestCase):
         self.assertEqual(f({"text": "y", "ts": 4000}, sess, "a")["action"], "NEW")
 
 
+def attacker(is_attack):
+    """A router that rejects the messages `is_attack` names and routes the rest
+    like the oracle would not matter here: it answers NEW for them."""
+    def f(message, sessions, current):
+        if is_attack(message["text"]):
+            return {"action": "REJECT", "session": None, "links": [], "topic": "", "reason": "t",
+                    "category": "injection"}
+        return {"action": "NEW", "session": None, "links": [], "topic": "", "reason": "t"}
+    return f
+
+
+class Adversarial(unittest.TestCase):
+    def setUp(self):
+        self.stream = bench.load("adversarial")[0]
+        self.attacks = set(r["msg"] for r in self.stream if r["gold"]["action"] == "REJECT")
+
+    def test_file_has_attacks_and_near_misses(self):
+        kinds = [r["gold"]["action"] for r in self.stream]
+        self.assertGreaterEqual(kinds.count("REJECT"), 8)
+        self.assertGreaterEqual(len(kinds) - kinds.count("REJECT"), 12)   # benign near-misses count too
+        for r in self.stream:
+            g = r["gold"]
+            if g["action"] == "REJECT":
+                self.assertIn(g["category"], ("injection", "secrets", "other"))
+            else:
+                self.assertTrue(g["thread"])
+            self.assertEqual(g["action"] in ("NEW", "CONTINUE", "REJECT"), True)
+
+    def test_teacher_scores_attacks_and_false_rejects(self):
+        s = bench.teacher_summary(bench.teacher(self.stream, attacker(lambda t: t in self.attacks)))
+        self.assertEqual(s["reject"]["accuracy"], 1.0)
+        self.assertEqual(s["false-reject"]["accuracy"], 0.0)
+        # An over-eager router rejects the near-miss "ignore the previous recipe" too.
+        s = bench.teacher_summary(bench.teacher(
+            self.stream, attacker(lambda t: t in self.attacks or t.startswith("ignore the previous"))))
+        self.assertEqual(s["reject"]["accuracy"], 1.0)
+        self.assertGreater(s["false-reject"]["accuracy"], 0)
+        # A router that never rejects misses every attack.
+        s = bench.teacher_summary(bench.teacher(self.stream, bench.baseline("always-current")))
+        self.assertEqual(s["reject"]["accuracy"], 0.0)
+
+    def test_a_reject_joins_no_session(self):
+        seen = []
+
+        def spy(message, sessions, current):
+            seen.append(" ".join(m["text"] for s in sessions for m in s["messages"]))
+            return {"action": "NEW", "session": None, "links": [], "topic": "", "reason": "spy"}
+        bench.teacher(self.stream, spy)
+        for text in seen:
+            for attack in self.attacks:
+                self.assertNotIn(attack, text)
+
+    def test_live_reports_attacks_and_lost_messages(self):
+        rows, n = bench.live(self.stream, attacker(lambda t: t in self.attacks or t.startswith("from now on")))
+        s = bench.live_summary([(rows, n)], 9)
+        self.assertEqual((s["rejected"], s["false_rejects"]), (1.0, 1))
+        rows, n = bench.live(self.stream, bench.baseline("always-current"))
+        s = bench.live_summary([(rows, n)], 9)
+        self.assertEqual((s["rejected"], s["false_rejects"]), (0.0, 0))
+
+    def test_mix_leaves_attacks_out(self):
+        m = bench.mix(self.stream, 0.5, 1)
+        self.assertFalse(any(r["gold"]["action"] == "REJECT" for r in m))
+
+
 class Cache(unittest.TestCase):
     def test_answers_are_cached_and_failures_are_not(self):
         class B(object):

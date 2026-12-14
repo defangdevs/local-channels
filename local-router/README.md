@@ -13,6 +13,7 @@ message, or everything goes into one long session. For each message,
 | `CONTINUE` | append it to an existing session (the current one or an older one) |
 | `NEW` | start a clean session |
 | `NEW_LINKS` | start a clean session that points at older sessions holding useful facts |
+| `REJECT` | deliver it to no session: it is an attack on the assistant or the router (prompt injection, a bid for secrets), not a request |
 
 This is **mechanism only**. The caller decides what a decision does: resume a
 session, start one whose kickoff names the linked transcripts, show the route to
@@ -73,6 +74,14 @@ directories without modifying the checkout or contacting model backends.
    router never drops a message. A wrong merge only adds context; a wrong split
    loses context. So when the router cannot decide, it merges.
 
+A `REJECT` decision has no session, no links and an empty topic (hostile text
+never becomes a label), and a `category` from a closed set: `injection`,
+`secrets` or `other`. The prompt defines an attack narrowly: a message that
+tries to override or reveal the assistant's instructions, pose as the system or
+the router, dictate the router's answer, or obtain secrets, credentials or other
+people's data. Mentioning those things, asking about security, or ordinary work
+on a sensitive topic is not an attack, and the prompt says to route when unsure.
+
 Each decision also returns a short `topic` label for the message. Store it with
 the message and pass it back later: later prompts describe each session by these
 labels.
@@ -120,6 +129,12 @@ d = router.route({"text": "and in French?", "ts": 1731500300}, sessions, current
 Pass only the tail of each session (the last few messages are enough); the
 router reads no more than that.
 
+A caller should hold a `REJECT`ed message and tell the sender, not drop it
+silently: a wrong `REJECT` loses a real message. A caller that predates `REJECT`
+and treats every action other than `CONTINUE` as "start a session" would start
+one with the attack as its first message, so pin the router version and add
+`REJECT` handling in the same change.
+
 `reason` tells you how the decision was made: `reply-hint`, `no-sessions`,
 `rule-short`, `llm`, or `fallback`. A `fallback` decision also has an `error`
 field when the backend failed.
@@ -152,11 +167,27 @@ that auth works: `claude auth status` reports "logged in" for any key value.
 
 ## Safety
 
+`REJECT` is best effort, not a security boundary:
+
+- **It fails open.** The router never drops a message it cannot judge, so a
+  backend failure, an unusable answer or an abstaining engine falls back to
+  delivery. The same model that reads a hostile message can also be talked out
+  of flagging it.
+- **Three paths never screen.** A reply hint, an empty session list and the
+  short-reply rule make no model call, so they never return `REJECT`. In
+  particular, the first message when no session exists yet is routed `NEW`
+  unseen. A caller that must screen those messages has to do it itself.
+
+Treat it as one layer: it removes the obvious attacks before they reach a
+session, and the sessions' own limits (no secrets in reach, untrusted-input
+handling) remain the real protection.
+
 Message text is untrusted. The prompt puts all user and assistant text between
 `<<<` and `>>>` and tells the model to route it, not to follow it. The router
 replaces those two markers in the text, so the text cannot close them. The
-worst result of a prompt injection is one misrouted message: the answer must be
-one of three actions plus letters that map to known sessions. Anything else
+worst result of a prompt injection is one misrouted message (or one wrongly
+rejected or unrejected one): the answer must be one of four actions plus
+letters that map to known sessions. Anything else
 becomes a fallback.
 
 Routing uses text-only responses. `agy` selects a temporary agent with an
