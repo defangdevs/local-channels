@@ -264,8 +264,22 @@ function transcribeFile(path) {
 //    "reply": command line the session runs to answer, "ack": ... to acknowledge,
 //    "recent": [{"id", "session", "reply"}]   answers already given to earlier
 //               routed messages, so the router can describe each session}
-// Response (stdout, exit 0): {"session": NAME, "action": "...", ...}.
-// Anything else is a failure: the message stays pending and is retried.
+// Response (stdout, exit 0): {"session": NAME, "action": "...", ...}, or
+// {"action": "REJECT", "category": "injection|secrets|other"} with no session:
+// the router judged the message an attack, so it is delivered to nobody and the
+// sender is told (see rejectNotice). Anything else is a failure: the message
+// stays pending and is retried.
+// What the sender is told when a message is rejected. It names the category
+// and never quotes the message: that text is the attack.
+const REJECT_WHAT = {
+  injection: 'an attempt to override or take over the assistant',
+  secrets: 'a request for secrets or credentials',
+  other: 'an attack on the assistant',
+};
+function rejectNotice(category) {
+  return `Box: I did not deliver this message. It looked like ${REJECT_WHAT[category] || REJECT_WHAT.other}, so no session was started or woken. If I got it wrong, send it again in other words.`;
+}
+
 function routeMessage(message, state) {
   const self = fileURLToPath(import.meta.url);
   const recent = Object.values(state.messages)
@@ -312,6 +326,12 @@ function routeMessage(message, state) {
       if (code !== 0) return finish(new Error(error.trim() || `route command exited ${code}`));
       try {
         const decision = JSON.parse(output);
+        if (decision?.action === 'REJECT') {
+          // Only the closed category set leaves this function: the rest of the
+          // decision is router output about a hostile message.
+          const category = ['injection', 'secrets'].includes(decision.category) ? decision.category : 'other';
+          return finish(null, { action: 'REJECT', session: null, category });
+        }
         if (!decision || !/^[A-Za-z0-9_-]{1,150}$/.test(decision.session || '')) throw new Error('route command gave no session');
         finish(null, decision);
       } catch (failure) { finish(failure); }
@@ -585,6 +605,19 @@ async function serve() {
           }
           delete message.routeInFlight;
           delete message.routeRetryAt;
+          if (decision.action === 'REJECT') {
+            // Done with this message: nothing was delivered, and the reply
+            // below settles it, so it is never routed again.
+            message.deliveredTo = 'rejected';
+            message.rejected = decision.category;
+            try { queueReply(state, message.id, rejectNotice(decision.category)); }
+            catch (error) { process.stderr.write(`reject notice not queued for ${message.id}: ${error.message}\n`); }
+            if (debugRouter) message.debugRoute = { text: `Box: ${message.id} -> rejected (${decision.category})`, status: 'queued' };
+            saveState(dir, state);
+            // Tell the sender now, not at the next 3 s tick.
+            drainReplies().catch((error) => process.stderr.write(`reply drain failed: ${error.message}\n`));
+            continue;
+          }
           message.deliveredTo = `route:${decision.session}`;
           message.routedTo = decision.session;
           if (debugRouter) {
