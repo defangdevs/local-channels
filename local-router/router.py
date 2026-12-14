@@ -415,7 +415,11 @@ class CommandBackend(object):
 class ClaudeCLI(object):
     """`claude -p` with the lean flags. Without them a call loads the user's
     whole Claude Code context (about 166k tokens, about $0.17 per Haiku call);
-    with them about $0.0005 and 2 s. The empty cwd keeps project CLAUDE.md out."""
+    with them about $0.0005 and 2 s. The empty cwd keeps project CLAUDE.md out.
+    --strict-mcp-config (with no --mcp-config) loads no MCP server: otherwise
+    every call first connects the user's configured servers, which took 35-78 s
+    against 3 s on a box with several, and a router call, whose input is hostile
+    text, has no business holding their tools."""
     name = "claude"
 
     def __init__(self, model="haiku", timeout=120, binary="claude"):
@@ -425,7 +429,7 @@ class ClaudeCLI(object):
         with tempfile.TemporaryDirectory() as d:
             p = subprocess.run([self.binary, "-p", "--model", self.model, "--output-format", "json",
                                 "--tools", "", "--no-session-persistence", "--setting-sources", "project",
-                                "--disable-slash-commands", "--system-prompt", system],
+                                "--disable-slash-commands", "--strict-mcp-config", "--system-prompt", system],
                                input=prompt, capture_output=True, text=True, timeout=self.timeout, cwd=d)
         if p.returncode:
             raise RuntimeError("claude exited %d: %s" % (p.returncode, p.stderr[-300:]))

@@ -139,7 +139,7 @@ python3 router.py probe --backend claude      # exit 0 when the backend answers
 
 | name | class | auth | notes |
 |---|---|---|---|
-| `claude` | `ClaudeCLI(model="haiku")` | the signed-in `claude` CLI | runs with `--tools "" --setting-sources project --disable-slash-commands --system-prompt` in an empty directory |
+| `claude` | `ClaudeCLI(model="haiku")` | the signed-in `claude` CLI | runs with `--tools "" --setting-sources project --disable-slash-commands --strict-mcp-config --system-prompt` in an empty directory, so it connects none of the user's MCP servers |
 | `codex` | `CodexCLI(model="gpt-6-luna", codex_home=None)` | the signed-in `codex` CLI | read-only sandbox and an ephemeral session. Pass `codex_home` (a directory that holds only `auth.json`) to keep the user's global `AGENTS.md` out of each call |
 | `agy` | `AntigravityCLI(model="gemini-4-hydrogen-low")` | the signed-in Antigravity CLI | temporary routing agent with a restricted tool set and AI credit overages disabled |
 | `anthropic` | `AnthropicAPI(model="claude-haiku-5-5")` | `ANTHROPIC_API_KEY` | Messages API, low effort |

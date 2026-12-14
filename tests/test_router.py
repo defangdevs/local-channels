@@ -346,6 +346,29 @@ class Backends(unittest.TestCase):
             self.assertEqual([c.args[0].name for c in probe.call_args_list], ["claude", "codex"])
 
 
+class ClaudeFlags(unittest.TestCase):
+    def test_no_mcp_server_is_loaded(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            argv_file = Path(d) / "argv.json"
+            fake = Path(d) / "claude"
+            fake.write_text("#!%s\n" % sys.executable + """
+import json, sys
+open(%r, "w").write(json.dumps(sys.argv[1:]))
+print(json.dumps({"result": '{"ok": true}'}))
+""" % str(argv_file), encoding="utf-8")
+            fake.chmod(0o755)
+            self.assertEqual(router.ClaudeCLI(binary=str(fake)).complete("sys", "prompt"), '{"ok": true}')
+            argv = json.loads(argv_file.read_text())
+        # A router call must connect no MCP server: that is slow, and the call
+        # reads hostile text. --strict-mcp-config with no --mcp-config loads none.
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertNotIn("--mcp-config", argv)
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+
+
 class Antigravity(unittest.TestCase):
     def fake_agy(self, agent="local-router-decision", step="agent_response", status="SUCCESS"):
         from pathlib import Path
