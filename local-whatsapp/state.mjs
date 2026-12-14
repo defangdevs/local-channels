@@ -117,7 +117,8 @@ export function quotedRouteMessage(state, message) {
 // the agent's text or history.
 export function quotedReplyOptions(entry) {
   const key = entry?.reactionKey;
-  if (!key?.id || !key.remoteJid || entry.control) return undefined;
+  // A rejected message is an attack: its text must not come back in the chat as a quote.
+  if (!key?.id || !key.remoteJid || entry.control || entry.rejected) return undefined;
   const label = entry.attachment ? `[${entry.attachment.kind}]` : '';
   const preview = [entry.text, label].filter(Boolean).join(' ').slice(0, 300);
   if (!preview) return undefined;

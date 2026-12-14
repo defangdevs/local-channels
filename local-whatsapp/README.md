@@ -174,6 +174,18 @@ pending. At the deadline the bridge stops the command's whole process group. It
 tries again 30 seconds after the failure, and a later message never overtakes
 it. The chosen session may run `ack` while the command is still running. The bridge never falls back to starting a session itself.
 
+A command that judges a message to be an attack answers
+`{"action": "REJECT", "category": "injection"}` instead, with no session.
+`category` is `injection`, `secrets` or anything else (shown as `other`); the
+bridge keeps only that closed set and ignores any `session` in the answer.
+Nothing is delivered. The message counts as handled, so it is never routed
+again, and the sender gets one reply: `Box: I did not deliver this message. It
+looked like ...`, which names the category and never quotes the message (the
+reply carries no WhatsApp quote either). If the outbox is full the notice is
+retried on the next pass, and a rejected message is never delivered, even to a
+target pinned later. The later messages are routed as usual. With `LOCAL_WHATSAPP_DEBUG=router` the bridge
+also sends `Box: ID -> rejected (CATEGORY)`.
+
 The bridge stays mechanism. Which session, which model decides and how the
 message reaches the session are the command's policy (agent-box uses
 `local-router` and its message bus). There is no route notice in the chat;
