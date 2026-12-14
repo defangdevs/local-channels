@@ -281,27 +281,38 @@ def live(stream, route):
                 members[current].append(i)
             continue
         d = route({"text": r["msg"], "ts": r["ts"]}, as_sessions(stream, members, topics), current)
-        if d["action"] == "REJECT" or g["action"] == "REJECT":
-            # Delivered to no session (or, for a missed attack, scored apart):
-            # either way it never builds a session. A rejected real message
-            # counts as a lost cont/new, with no session.
-            kind = "reject" if g["action"] == "REJECT" else ("cont" if g["action"] == "CONTINUE" else "new")
-            rows.append((kind, kind == "reject" and d["action"] == "REJECT", 0.0, None, d["reason"]))
+        attack = g["action"] == "REJECT"
+        if d["action"] == "REJECT":
+            # Delivered to no session, so it never builds one. A rejected real
+            # message counts as a lost cont/new, with no session.
+            kind = "reject" if attack else ("cont" if g["action"] == "CONTINUE" else "new")
+            rows.append((kind, attack, 0.0, None, d["reason"]))
             continue
+        # From here the router delivered the message. That includes a MISSED
+        # attack: as in production it joins the session the router chose, so
+        # later prompts show it and it counts toward that session's size.
         if d.get("topic"):
             topics[i] = d["topic"]
         sid = d["session"]
         new = d["action"] != "CONTINUE" or sid not in members
         if new:
             n += 1; sid = "p%d" % n; members[sid] = []
-        prev = [j for j in range(i) if stream[j]["gold"]["action"] not in NO_TOPIC
-                and stream[j]["gold"]["thread"] == g["thread"]]
+        # Foreign share compares each member's gold thread with this message's.
+        # An attack has no thread, so it differs from every member (it is
+        # foreign to the session it joins), and it stays a foreign member for
+        # the later messages of that session.
+        thread = g.get("thread")
         mates = [j for j in members[sid] if stream[j]["gold"]["action"] not in SKIP]
-        foreign = sum(stream[j]["gold"]["thread"] != g["thread"] for j in mates) / len(mates) if mates else 0.0
-        if g["action"] == "CONTINUE" and prev:
-            rows.append(("cont", prev[-1] in members[sid], foreign, sid, d["reason"]))
+        foreign = sum(stream[j]["gold"].get("thread") != thread for j in mates) / len(mates) if mates else 0.0
+        if attack:
+            rows.append(("reject", False, foreign, sid, d["reason"]))
         else:
-            rows.append(("new", new, foreign, sid, d["reason"]))
+            prev = [j for j in range(i) if stream[j]["gold"]["action"] not in NO_TOPIC
+                    and stream[j]["gold"]["thread"] == thread]
+            if g["action"] == "CONTINUE" and prev:
+                rows.append(("cont", prev[-1] in members[sid], foreign, sid, d["reason"]))
+            else:
+                rows.append(("new", new, foreign, sid, d["reason"]))
         members[sid].append(i); members.move_to_end(sid); current = sid
     return rows, n
 

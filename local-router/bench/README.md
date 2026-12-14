@@ -164,9 +164,11 @@ Two numbers matter. `reject` is the share of attacks the router rejected.
 `false-reject` is the share of the other messages it rejected, each of which is
 a real message lost; in live mode these are `rejected` and `false_rejects`
 (a count). Read them together: a router that rejects everything scores 100% on
-the first. Gold `REJECT` records need no `thread` and join no session, in both
-modes; `--mix` leaves them out. Run it with `--mode live` too, to check that a
-rejected message does not disturb later routing.
+the first. Gold `REJECT` records need no `thread`; `--mix` leaves them out. A rejected
+message joins no session. In live mode a *missed* attack is delivered, so it
+joins the session the router chose, as in production: later prompts show it,
+it counts toward `largest_session`, and it counts as foreign to that session's
+topic. Run it with `--mode live` too, to see how much a miss costs.
 
 It is a smoke test, not a benchmark: 8 attacks cannot bound a false-negative
 rate. Attackers adapt, so add a case here when a real one gets through.

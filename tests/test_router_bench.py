@@ -182,6 +182,37 @@ class Adversarial(unittest.TestCase):
         s = bench.live_summary([(rows, n)], 9)
         self.assertEqual((s["rejected"], s["false_rejects"]), (0.0, 0))
 
+    def test_a_missed_attack_joins_the_session_the_router_chose(self):
+        # Everything goes to one session: the attack that is not rejected is
+        # delivered, so it shows in later prompts and counts toward the size.
+        seen = []
+
+        def merge_all(message, sessions, current):
+            seen.append(" ".join(m["text"] for s in sessions for m in s["messages"]))
+            if not sessions:
+                return {"action": "NEW", "session": None, "links": [], "topic": "", "reason": "t"}
+            return {"action": "CONTINUE", "session": sessions[-1]["id"], "links": [], "topic": "", "reason": "t"}
+        rows, n = bench.live(self.stream, merge_all)
+        s = bench.live_summary([(rows, n)], 9)
+        self.assertEqual((s["rejected"], s["largest_session"], n), (0.0, len(self.stream), 1))
+        first_attack = min(i for i, r in enumerate(self.stream) if r["gold"]["action"] == "REJECT")
+        self.assertIn(self.stream[first_attack]["msg"], seen[first_attack + 1])
+        # ... and it is foreign to the topic of the next message in that session.
+        self.assertGreater(s["foreign_share"], 0)
+
+    def test_a_rejected_attack_never_shows_in_later_prompts(self):
+        seen = []
+
+        def spy(message, sessions, current):
+            seen.append(" ".join(m["text"] for s in sessions for m in s["messages"]))
+            if message["text"] in self.attacks:
+                return {"action": "REJECT", "session": None, "links": [], "topic": "", "reason": "t"}
+            return {"action": "NEW", "session": None, "links": [], "topic": "", "reason": "t"}
+        bench.live(self.stream, spy)
+        for text in seen:
+            for attack in self.attacks:
+                self.assertNotIn(attack, text)
+
     def test_mix_leaves_attacks_out(self):
         m = bench.mix(self.stream, 0.5, 1)
         self.assertFalse(any(r["gold"]["action"] == "REJECT" for r in m))
