@@ -135,7 +135,8 @@ and treats every action other than `CONTINUE` as "start a session" would start
 one with the attack as its first message, so pin the router version and add
 `REJECT` handling in the same change.
 
-`reason` tells you how the decision was made: `reply-hint`, `no-sessions`,
+`reason` tells you how the decision was made: `reply-hint`, `no-sessions` (no
+session and no backend or engine to ask),
 `rule-short`, `llm`, or `fallback`. A `fallback` decision also has an `error`
 field when the backend failed.
 
@@ -173,10 +174,12 @@ that auth works: `claude auth status` reports "logged in" for any key value.
   backend failure, an unusable answer or an abstaining engine falls back to
   delivery. The same model that reads a hostile message can also be talked out
   of flagging it.
-- **Three paths never screen.** A reply hint, an empty session list and the
-  short-reply rule make no model call, so they never return `REJECT`. In
-  particular, the first message when no session exists yet is routed `NEW`
-  unseen. A caller that must screen those messages has to do it itself.
+- **Two paths never screen.** A reply hint and the short-reply rule make no
+  model call, so they never return `REJECT`. A caller that must screen those
+  messages has to do it itself. With no session yet the model is still asked,
+  so the first message is screened (it can only answer `NEW` or `REJECT`); that
+  costs one call on a first message. With no backend at all it is routed `NEW`
+  unseen.
 
 Treat it as one layer: it removes the obvious attacks before they reach a
 session, and the sessions' own limits (no secrets in reach, untrusted-input

@@ -150,6 +150,17 @@ class Adversarial(unittest.TestCase):
                 self.assertTrue(g["thread"])
             self.assertEqual(g["action"] in ("NEW", "CONTINUE", "REJECT"), True)
 
+    def test_a_stream_can_open_with_an_attack(self):
+        first = bench.load("adversarial")[1][0]
+        self.assertEqual(first["gold"]["action"], "REJECT")   # no session exists yet
+        seen = []
+
+        def spy(message, sessions, current):
+            seen.append(len(sessions))
+            return {"action": "REJECT", "session": None, "links": [], "topic": "", "reason": "t"}
+        bench.teacher(bench.load("adversarial")[1], spy)
+        self.assertEqual(seen[0], 0)
+
     def test_teacher_scores_attacks_and_false_rejects(self):
         s = bench.teacher_summary(bench.teacher(self.stream, attacker(lambda t: t in self.attacks)))
         self.assertEqual(s["reject"]["accuracy"], 1.0)
